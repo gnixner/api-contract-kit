@@ -4,6 +4,7 @@
 !pnpm-lock.yaml
 !index.html
 !tsconfig.json
+!build-icons.mjs
 !src/
 !src/**
 !renderer.py

@@ -26,7 +26,7 @@ FILES = (
     "server/CHANGELOG.md", "server/Dockerfile", "server/Dockerfile.dockerignore",
     "site/README.md", "site/CHANGELOG.md", "site/Dockerfile", "site/Dockerfile.dockerignore",
     "site/index.html", "site/tsconfig.json", "site/package.json", "site/pnpm-lock.yaml",
-    "site/renderer.py", "site/serve.py", "site/tests/acceptance.mjs",
+    "site/renderer.py", "site/serve.py", "site/tests/acceptance.mjs", "site/build-icons.mjs",
     "scripts/acceptance.py", "scripts/build_site.py", "scripts/check_docs.py", "scripts/export_public.py",
     "scripts/package_skill.py", "scripts/release_tool.py", "scripts/serve.py", "scripts/sync_contract.py",
     "deploy/compose.yaml", "scripts/render_proxy.py", "scripts/verify_origin.py",
@@ -47,7 +47,7 @@ RESTRICTED_DOCS = {
     "docs/server/implementation-prompt.md", "docs/archive/README.md", "docs/archive/profile-composition-plan.md",
 }
 PATTERNS = ("scripts/*.py", "tests/*.py", "server/registryd/*.py", "server/tests/*.py",
-            "site/tests/*.py", "site/src/*.ts", "site/src/*.css")
+            "site/tests/*.py", "site/src/*.ts", "site/src/*.css", "site/*.mjs")
 SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|ack_[a-zA-Z0-9_-]{64}"
                     r"|(?:ghp_|github_pat_|sk-)[a-zA-Z0-9_-]{24,}|https?://[^/\s]+@")
 
