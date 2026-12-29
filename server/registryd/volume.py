@@ -19,30 +19,36 @@ switch what is served.
 """
 import fcntl
 import os
+import uuid
 from pathlib import Path
+
+from .ack_contract import site_id
 
 from .errors import Unavailable, RecoveryFailed
 from .util import digest, fsync_dir, persist_bytes, persist_json, read_json, utcnow
 
-VOLUME_FORMAT = 1
+VOLUME_FORMAT = 2
 LOCK_TIMEOUT = 30
 
 
 class WriteLock:
     """Exclusive cross-process lock. Both the service and the offline CLI take it."""
 
-    def __init__(self, volume):
+    def __init__(self, volume, *, readonly=False):
         self.volume = Path(volume)
+        self.readonly = readonly
         self.fd = None
 
     def acquire(self, timeout=LOCK_TIMEOUT):
         import errno
         import time
-        flag = os.open(str(self.volume / ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        flags = os.O_RDONLY if self.readonly else os.O_CREAT | os.O_RDWR
+        flag = os.open(str(self.volume / ".lock"), flags, 0o600)
         deadline = time.time() + timeout
         while True:
             try:
-                fcntl.flock(flag, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                mode = fcntl.LOCK_SH if self.readonly else fcntl.LOCK_EX
+                fcntl.flock(flag, mode | fcntl.LOCK_NB)
                 self.fd = flag
                 return self
             except OSError as exc:
@@ -84,7 +90,7 @@ class Volume:
         for d in (vol.path, vol.packages / "core", vol.packages / "profiles",
                   vol.snapshots, vol.tmp):
             d.mkdir(parents=True, exist_ok=True)
-        persist_json(vol.path / "VOLUME_FORMAT", {"format": VOLUME_FORMAT})
+        persist_json(vol.path / "VOLUME_FORMAT", {"format": VOLUME_FORMAT, "siteId": uuid.uuid4().hex})
         persist_bytes(vol.current_path, b"")
         fsync_dir(vol.path)
         return vol
@@ -93,12 +99,40 @@ class Volume:
         marker = self.path / "VOLUME_FORMAT"
         if not marker.exists():
             raise Unavailable("卷未初始化，先运行 init: %s" % self.path)
-        if read_json(marker).get("format") != VOLUME_FORMAT:
-            raise Unavailable("卷格式版本不兼容")
+        self.format_info()
         for d in (self.packages, self.snapshots, self.tmp):
             if not d.is_dir():
                 raise Unavailable("卷目录缺失: %s" % d)
         return self
+
+    def format_info(self):
+        marker = read_json(self.path / "VOLUME_FORMAT")
+        if not isinstance(marker, dict) or type(marker.get("format")) is not int:
+            raise Unavailable("卷格式版本不兼容")
+        if marker == {"format": 1}:
+            return marker
+        if marker.get("format") != VOLUME_FORMAT or set(marker) - {"format", "siteId", "previousSiteId"}:
+            raise Unavailable("卷格式版本不兼容")
+        try:
+            site_id(marker.get("siteId"))
+            if marker.get("previousSiteId") is not None:
+                site_id(marker["previousSiteId"])
+        except ValueError as exc:
+            raise RecoveryFailed("卷身份无效") from exc
+        return marker
+
+    def begin_upgrade(self, *, fork=False):
+        # Called under the volume lock, or on a private restore before exposure.
+        marker = self.format_info()
+        if marker["format"] == 1 or fork:
+            marker = {"format": VOLUME_FORMAT, "siteId": uuid.uuid4().hex,
+                      "previousSiteId": marker.get("siteId")}
+            persist_json(self.path / "VOLUME_FORMAT", marker)
+        return marker
+
+    def finish_upgrade(self, marker):
+        if "previousSiteId" in marker:
+            persist_json(self.path / "VOLUME_FORMAT", {"format": VOLUME_FORMAT, "siteId": marker["siteId"]})
 
     # -- current pointer ------------------------------------------------------
     def read_current(self):

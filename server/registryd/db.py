@@ -9,7 +9,7 @@ import sqlite3
 
 from .util import utcnow
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Retain the operation and its audit history. Only completed keys can expire.
 _EXPIRED_KEY = "status != 'pending' AND julianday(finished_at) <= julianday('now', '-30 days')"
@@ -119,48 +119,69 @@ def migrate(conn):
                  " version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
     row = conn.execute("SELECT MAX(version) v FROM schema_migrations").fetchone()
     current = row["v"] or 0
-    if current >= SCHEMA_VERSION:
-        return
-    if current == 0:
-        conn.executescript(_SCHEMA)
-    elif current == 1:
-        # v1 -> v2: generations become TEXT (zero-padded), operations carry the
-        # materialization payload and the pre-generated response for recovery.
-        conn.executescript("""
-CREATE TABLE operations_next (
-  id TEXT PRIMARY KEY,
-  account_id TEXT NOT NULL,
-  action TEXT NOT NULL,
-  target TEXT NOT NULL DEFAULT '',
-  idempotency_key TEXT,
-  request_hash TEXT,
-  payload TEXT,
-  status TEXT NOT NULL CHECK (status IN ('pending','done','aborted','failed')),
-  target_generation TEXT,
-  response TEXT,
-  error TEXT,
-  created_at TEXT NOT NULL,
-  finished_at TEXT
-);
-INSERT INTO operations_next
-  SELECT id, account_id, action, target, idempotency_key, request_hash, NULL, status,
-         CASE WHEN target_generation IS NULL THEN NULL
-              ELSE printf('%06d', target_generation) END,
-         response, error, created_at, finished_at
-  FROM operations;
-DROP TABLE operations;
-ALTER TABLE operations_next RENAME TO operations;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_idem
-  ON operations(account_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
-""")
-    elif current != 2:
+    if current > SCHEMA_VERSION:
         raise RuntimeError("unsupported schema version %s" % current)
-    if current in (1, 2):
-        conn.execute("ALTER TABLE namespaces ADD COLUMN maintainers TEXT NOT NULL DEFAULT '[]'")
-    for version in range(current + 1, SCHEMA_VERSION + 1):
-        conn.execute("INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)",
-                     (version, utcnow()))
-    conn.commit()
+    if current == SCHEMA_VERSION:
+        return
+    # executescript can commit a pending transaction before running its script.
+    # Start inside the script so schema changes and version records commit together.
+    with conn:
+        if current == 0:
+            conn.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA)
+        elif current == 1:
+            # v1 -> v2: generations become TEXT (zero-padded), operations carry the
+            # materialization payload and the pre-generated response for recovery.
+            conn.executescript("""
+    BEGIN IMMEDIATE;
+    CREATE TABLE operations_next (
+      id TEXT PRIMARY KEY,
+      account_id TEXT NOT NULL,
+      action TEXT NOT NULL,
+      target TEXT NOT NULL DEFAULT '',
+      idempotency_key TEXT,
+      request_hash TEXT,
+      payload TEXT,
+      status TEXT NOT NULL CHECK (status IN ('pending','done','aborted','failed')),
+      target_generation TEXT,
+      response TEXT,
+      error TEXT,
+      created_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+    INSERT INTO operations_next
+      SELECT id, account_id, action, target, idempotency_key, request_hash, NULL, status,
+             CASE WHEN target_generation IS NULL THEN NULL
+                  ELSE printf('%06d', target_generation) END,
+             response, error, created_at, finished_at
+      FROM operations;
+    DROP TABLE operations;
+    ALTER TABLE operations_next RENAME TO operations;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_operations_idem
+      ON operations(account_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+    """)
+        else:
+            conn.execute("BEGIN IMMEDIATE")
+        if current in (1, 2):
+            conn.execute("ALTER TABLE namespaces ADD COLUMN maintainers TEXT NOT NULL DEFAULT '[]'")
+        access_schema = """CREATE TABLE profile_access (
+            namespace TEXT NOT NULL REFERENCES namespaces(id),
+            account_id TEXT NOT NULL REFERENCES accounts(id),
+            granted_by TEXT NOT NULL REFERENCES accounts(id),
+            granted_at TEXT NOT NULL,
+            revoked_at TEXT,
+            PRIMARY KEY(namespace, account_id))"""
+        # A previous v3 upgrade could stop after creating this empty table.
+        # Resume only the exact known schema instead of ignoring an incompatible table.
+        existing = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='profile_access'").fetchone()
+        if existing is None:
+            conn.execute(access_schema)
+        elif (current != 3 or existing["sql"].split() != access_schema.split() or
+              conn.execute("SELECT 1 FROM profile_access LIMIT 1").fetchone()):
+            raise RuntimeError("unexpected profile_access table before migration")
+        for version in range(current + 1, SCHEMA_VERSION + 1):
+            conn.execute("INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)",
+                         (version, utcnow()))
 
 
 class Store:
@@ -209,6 +230,11 @@ class Store:
             (utcnow(), reason, token_id))
 
     def revoke_tokens_for(self, account_id=None, namespace=None, reason=""):
+        if account_id is not None and namespace is not None:
+            return self.conn.execute(
+                "UPDATE tokens SET revoked_at=?, revoked_reason=? "
+                "WHERE namespace=? AND account_id=? AND revoked_at IS NULL",
+                (utcnow(), reason, namespace, account_id)).rowcount
         if namespace is not None:
             self.conn.execute(
                 "UPDATE tokens SET revoked_at=?, revoked_reason=? WHERE namespace=? AND revoked_at IS NULL",
@@ -221,6 +247,29 @@ class Store:
     def touch_token(self, token_id):
         self.conn.execute("UPDATE tokens SET last_used_at=? WHERE id=?",
                           (utcnow(), token_id))
+
+    def profile_access(self, namespace, account_id):
+        return self.conn.execute(
+            "SELECT * FROM profile_access WHERE namespace=? AND account_id=?",
+            (namespace, account_id)).fetchone()
+
+    def list_access(self, namespace):
+        return [r[0] for r in self.conn.execute(
+            "SELECT account_id FROM profile_access WHERE namespace=? AND revoked_at IS NULL ORDER BY account_id",
+            (namespace,))]
+
+    def legacy_accounts(self, namespace):
+        return [r[0] for r in self.conn.execute(
+            "SELECT DISTINCT account_id FROM tokens WHERE namespace=? AND revoked_at IS NULL ORDER BY account_id",
+            (namespace,))]
+
+    def set_profile_access(self, namespace, account_id, granted_by, active):
+        now = utcnow()
+        self.conn.execute(
+            "INSERT INTO profile_access(namespace,account_id,granted_by,granted_at,revoked_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(namespace,account_id) DO UPDATE SET "
+            "granted_by=excluded.granted_by,granted_at=excluded.granted_at,revoked_at=excluded.revoked_at",
+            (namespace, account_id, granted_by, now, None if active else now))
 
     # -- namespaces ---------------------------------------------------------
     def create_namespace(self, ns_id, owner, display_name):

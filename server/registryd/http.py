@@ -24,7 +24,8 @@ from .util import digest, dumps
 class Server(ThreadingHTTPServer):
     request_queue_size = 32
 
-    def __init__(self, address, engine, prefix="/", rate=30, frontend=None):
+    def __init__(self, address, engine, prefix="/", rate=30, frontend=None, admin_api=False):
+        self.admin_api = admin_api
         self.frontend = frontend
         self.engine = engine
         self.prefix = "/" + prefix.strip("/") + "/" if prefix.strip("/") else "/"
@@ -204,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
             raise Gone("配置已删除")
         raise NotFound("资源不存在")
 
-    def body(self, zip_upload):
+    def body(self, zip_upload, *, core=False):
         lengths = self.headers.get_all("Content-Length", [])
         if self.headers.get("Transfer-Encoding") or len(lengths) > 1:
             raise bad("请求长度无效")
@@ -220,6 +221,8 @@ class Handler(BaseHTTPRequestHandler):
         data = self.rfile.read(size)
         if len(data) != size:
             raise bad("请求体不完整")
+        if core:
+            return data
         if zip_upload:
             try:
                 with ZipFile(BytesIO(data)) as archive:
@@ -233,6 +236,95 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(obj, dict):
             raise bad("需要 JSON 对象")
         return obj
+
+    def admin_api(self, actor, parts, query):
+        engine = self.server.engine
+        engine.require_admin(actor)
+        if self.command in ("GET", "HEAD"):
+            if parts == ["tokens"]:
+                params = parse_qs(query, keep_blank_values=True)
+                if set(params) - {"account"} or ("account" in params and
+                                                  (len(params["account"]) != 1 or not params["account"][0])):
+                    raise bad("账号过滤条件无效")
+                return 200, engine.tokens(actor, params.get("account", [None])[0])
+            if not query and parts == ["accounts"]:
+                return 200, engine.accounts(actor)
+            if not query and len(parts) == 2 and parts[0] == "requests" and re.fullmatch(r"[a-f0-9]{32}", parts[1]):
+                return 200, engine.admin_request(actor, parts[1])
+            raise NotFound("管理接口不存在")
+        if self.command != "POST" or query:
+            raise NotFound("管理接口不存在")
+        key = self.headers.get("Idempotency-Key", "")
+        if len(self.headers.get_all("Idempotency-Key", [])) != 1 or not re.fullmatch(r"[a-f0-9]{32}", key):
+            raise bad("管理操作须使用 32 位十六进制标识")
+        self.server.limit(actor.account_id)
+        core = parts == ["core"]
+        body = self.body(core, core=core)
+        request_hash = digest(dumps(["POST", "admin", parts, digest(body) if core else body]))
+        opts = dict(idem_key=key, request_hash=request_hash)
+        if core:
+            return 200, engine.core_upgrade(actor, body, **opts)
+        if parts == ["accounts"] or parts == ["tokens"]:
+            return self.admin_issue(actor, parts[0], body, opts)
+        if len(parts) != 3 or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", parts[1]):
+            raise NotFound("管理接口不存在")
+        group, target, action = parts
+        if (group, action) == ("accounts", "role"):
+            if set(body) != {"role", "confirm"} or body["confirm"] != target:
+                raise ValidationFailed("角色变更须确认目标账号")
+            result = engine.set_role(actor, target, body["role"], **opts)
+            return (201 if "token" in result else 200), result
+        if (group, action) == ("accounts", "status"):
+            if set(body) != {"status"} or body["status"] not in ("active", "frozen"):
+                raise bad("账号状态无效")
+            engine.set_account_status(actor, target, body["status"], **opts)
+            return 200, {"account": target, "status": body["status"]}
+        if (group, action) == ("tokens", "revoke"):
+            if body:
+                raise bad("撤销请求不接受附加字段")
+            engine.revoke_token(actor, target, **opts)
+            return 200, {"revoked": target}
+        if group == "profiles":
+            if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", target):
+                raise bad("配置 ID 无效")
+            return self.admin_profile(actor, target, action, body, opts)
+        raise NotFound("管理接口不存在")
+
+    def admin_issue(self, actor, resource, body, opts):
+        if set(body) - {"account", "label"} or not all(isinstance(v, str) for v in body.values()):
+            raise bad("账号或标签无效")
+        account, label = body.get("account"), body.get("label", "")
+        if account is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", account):
+            raise bad("账号 ID 无效")
+        if resource == "accounts":
+            if not label.strip():
+                raise bad("需要作者显示名")
+            account, token = self.server.engine.create_account(actor, label, account_id=account, **opts)
+            token_id = self.server.engine.admin_request(actor, opts["idem_key"])["result"]["tokenId"]
+        else:
+            if not account:
+                raise bad("需要账号 ID")
+            try:
+                contract.check_metadata(label, "label")
+            except contract.DisclosureError as exc:
+                raise ValidationFailed(str(exc), "privacy_violation") from exc
+            token_id, token = self.server.engine.issue_token(actor, account, label=label, **opts)
+        return 201, {"account": account, "tokenId": token_id, "token": token}
+
+    def admin_profile(self, actor, pid, action, body, opts):
+        engine = self.server.engine
+        if action == "takedown":
+            hard = body.get("hard", False)
+            if type(hard) is not bool or set(body) - {"hard", "confirm"} or ("confirm" in body and not hard):
+                raise bad("下架参数无效")
+            if hard and body.get("confirm") != pid:
+                raise ValidationFailed("永久下架须确认目标 ID")
+            return 200, engine.takedown(actor, pid, hard, **opts)
+        if action == "withdraw-version":
+            if set(body) != {"version", "confirm"} or body["confirm"] != f"{pid}@{body['version']}":
+                raise ValidationFailed("永久撤回须确认 ID 和版本")
+            return 200, engine.withdraw_version(actor, pid, body["version"], **opts)
+        raise NotFound("管理接口不存在")
 
     def api(self, path, query):
         engine = self.server.engine
@@ -254,12 +346,22 @@ class Handler(BaseHTTPRequestHandler):
             filename = parse_qs(query, keep_blank_values=True).get("file", [None])[0]
             result = package_files(volume, volume.snapshot_dir(current), pid, version, filename)
             return 200, result if filename is None else {"file": filename, "text": result}
+        if path.startswith("admin/") and not self.server.admin_api:
+            raise NotFound("管理接口未启用")
+        if len(self.headers.get_all("Authorization", [])) != 1:
+            raise Unauthorized("需要唯一的 Bearer 令牌")
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
             raise Unauthorized("需要 Bearer 令牌")
         actor = engine.authenticate(auth[7:])
         parts = path.split("/")
+        if parts[0] == "admin":
+            return self.admin_api(actor, parts[1:], query)
         if method in ("GET", "HEAD"):
+            if path == "me" and not query:
+                return 200, engine.identity(actor, admin_api=self.server.admin_api)
+            if len(parts) == 3 and parts[0] == "profiles" and parts[2] == "access" and not query:
+                return 200, engine.access(actor, parts[1])
             if len(parts) == 2 and parts[0] == "operations":
                 op = engine.get_operation(actor, parts[1])
                 result = op["response"] if op["status"] == "done" else None
@@ -268,10 +370,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 3 and parts[0] == "profiles" and parts[2] == "status":
                 return 200, engine.profile_status(actor, parts[1])
             raise NotFound("接口不存在")
-        if actor.is_admin:
-            raise Forbidden("管理账号请使用 CLI")
         key = self.headers.get("Idempotency-Key", "")
-        if not re.fullmatch(r"[!-~]{1,128}", key):
+        if len(self.headers.get_all("Idempotency-Key", [])) != 1 or not re.fullmatch(r"[!-~]{1,128}", key):
             raise bad("缺少有效幂等键")
         self.server.limit(actor.account_id)
         if parts[0] != "profiles":
@@ -303,6 +403,16 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, engine.update_metadata(actor, pid, body.get("displayName"),
                                                    body.get("description"), body.get("tags"),
                                                    maintainers=body.get("maintainers"), **opts)
+        if len(parts) == 4 and parts[2] == "access" and method in ("PUT", "DELETE"):
+            account = parts[3]
+            if query or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", account):
+                raise bad("目标账号无效")
+            if set(body) - {"convertLegacy"} or type(body.get("convertLegacy", False)) is not bool:
+                raise bad("授权参数无效")
+            if method == "DELETE" and body:
+                raise bad("撤销授权不接受附加参数")
+            return 200, engine.set_access(actor, pid, account, method == "PUT",
+                                          convert_legacy=body.get("convertLegacy", False), **opts)
         if len(parts) == 4 and parts[2] == "collaborators":
             if method == "PUT":
                 label = body.get("label", "")
@@ -323,9 +433,11 @@ def main(frontend=None):
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--prefix", default="/")
     parser.add_argument("--rate", type=int, default=30)
+    parser.add_argument("--admin-api", action=argparse.BooleanOptionalAction, default=False,
+                        help="启用独立管理员接口，仅用于受信 HTTPS 反代")
     args = parser.parse_args()
     engine = Engine(args.volume).open()
-    with Server((args.host, args.port), engine, args.prefix, args.rate, frontend) as server:
+    with Server((args.host, args.port), engine, args.prefix, args.rate, frontend, admin_api=args.admin_api) as server:
         server.serve_forever()
 
 

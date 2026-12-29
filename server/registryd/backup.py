@@ -10,8 +10,11 @@ Every export carries a complete digest manifest; verify and restore actually
 re-check every byte against it, plus pointer/snapshot/DB internal consistency.
 """
 import json
+import os
+import tempfile
 import shutil
 import sqlite3
+import uuid
 from pathlib import Path
 
 from . import db as dbm
@@ -52,6 +55,9 @@ def export_backup(volume, dest):
         raise Unavailable("导出目标必须为空目录: %s" % dest)
     dest.mkdir(parents=True, exist_ok=True)
     with WriteLock(volume.path):
+        marker = volume.format_info()
+        if marker["format"] == 1 or "previousSiteId" in marker:
+            raise Unavailable("请先用新版服务完成卷升级再导出")
         if volume_pending(volume):
             raise Unavailable("存在未完成操作，先恢复再备份")
         # 统一状态校验入口：损坏的卷不允许导出
@@ -73,7 +79,8 @@ def export_backup(volume, dest):
         body["files"] = _tree_digests(dest)
         persist_json(dest / MANIFEST_NAME, body)
         fsync_dir(dest)
-    return {"format": EXPORT_FORMAT, "exportedAt": body["exportedAt"], "current": current}
+    return {"format": EXPORT_FORMAT, "exportedAt": body["exportedAt"], "current": current,
+            "manifestSha256": digest((dest / MANIFEST_NAME).read_bytes())}
 
 
 def _online_backup(src, dest):
@@ -99,7 +106,7 @@ def volume_pending(volume):
         conn.close()
 
 
-def verify_export(directory):
+def verify_export(directory, expected_sha256=None):
     """Check a backup image: self digest, per-file digests, then the unified
     committed-state verification (pointer, snapshot internals, package bytes,
     DB <-> registry deep consistency)."""
@@ -107,7 +114,10 @@ def verify_export(directory):
     info = directory / MANIFEST_NAME
     if not info.is_file():
         raise ValidationFailed("缺少 %s，不是服务备份" % MANIFEST_NAME)
-    meta = json.loads(info.read_text(encoding="utf-8"))
+    raw = info.read_bytes()
+    if expected_sha256 is not None and digest(raw) != expected_sha256:
+        raise ValidationFailed("导出清单与独立可信摘要不符")
+    meta = json.loads(raw.decode("utf-8"))
     if meta.get("format") != EXPORT_FORMAT:
         raise ValidationFailed("备份格式版本不兼容")
     expected = meta.get("files")
@@ -133,6 +143,8 @@ def verify_export(directory):
 
     # 2. unified committed-state verification on the backup image itself
     vol = Volume(directory)
+    if "previousSiteId" in vol.format_info():
+        raise ValidationFailed("备份包含未完成的卷升级")
     conn = sqlite3.connect((directory / "registry.db").resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
     conn.row_factory = sqlite3.Row
     try:
@@ -140,7 +152,7 @@ def verify_export(directory):
             raise ValidationFailed("数据库完整性检查失败")
         if conn.execute("SELECT 1 FROM operations WHERE status='pending'").fetchone():
             raise ValidationFailed("备份存在待完成操作")
-        statecheck.verify_committed_state(vol, dbm.Store(conn), disclosure=True)
+        statecheck.verify_committed_state(vol, dbm.Store(conn), disclosure=True, backfill=False)
     finally:
         conn.close()
 
@@ -152,22 +164,61 @@ def verify_export(directory):
             "files": len(actual), "exportedAt": meta["exportedAt"]}
 
 
-def restore_backup(source, volume):
-    """Rebuild an empty volume from a verified backup image (offline restore)."""
+def restore_backup(source, volume, expected_sha256=None, *, fork_admin=None):
+    """Publish the restored directory atomically, already paused for cutover."""
+    from .engine import Engine, new_token
+
+    if fork_admin is not None and not expected_sha256:
+        raise ValidationFailed("独立恢复须核对可信备份清单摘要")
     source = Path(source)
-    verify_export(source)
+    verify_export(source, expected_sha256)
     volume = Path(volume)
-    if volume.exists() and any(volume.iterdir()):
+    if volume.is_symlink() or (volume.exists() and (not volume.is_dir() or any(volume.iterdir()))):
         raise Unavailable("恢复目标必须为空目录，不能覆盖运行中的卷")
-    volume.mkdir(parents=True)
-    shutil.copytree(source / "packages", volume / "packages")
-    shutil.copytree(source / "snapshots", volume / "snapshots")
-    shutil.copy2(source / "registry.db", volume / "registry.db")
-    shutil.copy2(source / "current", volume / "current")
-    shutil.copy2(source / "VOLUME_FORMAT", volume / "VOLUME_FORMAT")
-    (volume / "tmp").mkdir(exist_ok=True)
-    fsync_dir(volume)
-    return {"restored": str(volume), "current": _read_current_raw(source)}
+    volume.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=volume.parent, prefix=".restore-") as tmp:
+        target = Path(tmp) / "volume"
+        target.mkdir(mode=0o700)
+        for name in ("packages", "snapshots"):
+            shutil.copytree(source / name, target / name)
+        for name in ("registry.db", "current", "VOLUME_FORMAT"):
+            shutil.copy2(source / name, target / name)
+        # Verify the copy before changing local maintenance state.
+        shutil.copy2(source / MANIFEST_NAME, target / MANIFEST_NAME)
+        verify_export(target, expected_sha256)
+        (target / MANIFEST_NAME).unlink()
+        (target / "tmp").mkdir()
+        restored = Volume(target)
+        if fork_admin is not None:
+            restored.begin_upgrade(fork=True)
+        conn = dbm.connect(target / "registry.db")
+        try:
+            store = dbm.Store(conn)
+            paused = bool(conn.execute("SELECT 1 FROM accounts LIMIT 1").fetchone())
+            if paused:
+                store.set_site_state("writes_paused", True)
+            if fork_admin is not None:
+                admin = store.get_account(fork_admin)
+                if not admin or not admin["is_admin"] or admin["status"] != "active":
+                    raise ValidationFailed("独立恢复须指定有效管理员账号")
+                conn.execute("UPDATE tokens SET revoked_at=?, revoked_reason='site fork' WHERE revoked_at IS NULL",
+                             (utcnow(),))
+                plain = new_token()
+                token_id = uuid.uuid4().hex
+                store.add_token(token_id, fork_admin, None, digest(plain.encode()), "site fork")
+                store.audit(fork_admin, token_id, None, "site.fork", {"siteId": restored.format_info()["siteId"]})
+            conn.commit()
+        finally:
+            conn.close()
+        Engine(target).open()
+        result = {"restored": str(volume), "current": restored.read_current(), "writesPaused": paused,
+                  "siteId": restored.format_info()["siteId"]}
+        if fork_admin is not None:
+            result["token"] = plain
+        fsync_dir(target)
+        os.replace(target, volume)
+        fsync_dir(volume.parent)
+    return result
 
 
 def export_manifest_bytes(directory):

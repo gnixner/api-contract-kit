@@ -72,10 +72,10 @@ def verify_snapshot_files(volume, current, disclosure=False):
                 raise RecoveryFailed("Profile 公开检查失败: " + rel) from exc
     if disclosure:
         try:
-            contract.check_metadata(registry, "registry")
+            contract.check_registry_metadata(registry)
             catalog = json.loads((snap / "catalog.json").read_bytes())
             for item in catalog["profiles"]:
-                contract.check_metadata({k: value for k, value in item.items() if k != "docs"})
+                contract.check_package_group({k: value for k, value in item.items() if k != "docs"})
                 for text in item["docs"].values():
                     contract.check_text(text, "catalog", historical=True)
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
@@ -114,12 +114,22 @@ def _logical_db_registry(conn, registry, blocked):
             raise RecoveryFailed("配置 %s latest 不一致" % ns_id)
 
 
-def verify_committed_state(volume, store, disclosure=False):
+def verify_committed_state(volume, store, disclosure=False, *, backfill=True):
     """Full check. Raises RecoveryFailed; returns the current generation or None.
 
     Legacy volumes without a committed_generation record are backfilled once the
     rest of the state verifies, so the cross-check protects every new volume."""
     current = volume.validate_current()
+    schema = store.conn.execute("SELECT max(version) FROM schema_migrations").fetchone()[0]
+    if schema and schema >= 4:
+        invalid = store.conn.execute(
+            "SELECT 1 FROM profile_access p JOIN namespaces n ON p.namespace=n.id "
+            "WHERE p.account_id=n.owner_account_id OR p.granted_by<>n.owner_account_id "
+            "OR (n.status='deleted' AND p.revoked_at IS NULL) "
+            "OR EXISTS (SELECT 1 FROM tokens t WHERE t.namespace=p.namespace "
+            "AND t.account_id=p.account_id AND t.revoked_at IS NULL) LIMIT 1").fetchone()
+        if invalid:
+            raise RecoveryFailed("项目授权与所有权或旧令牌冲突")
     blocked = store.get_site_state("withdrawn") or {}
     if current:
         manifest = volume.read_manifest(current)
@@ -153,10 +163,22 @@ def verify_committed_state(volume, store, disclosure=False):
         raise RecoveryFailed(
             "current 指针 %s 与已提交代次 %s 不符" % (current, committed))
     registry = verify_snapshot_files(volume, current, disclosure)
+    marker = volume.format_info()
+    identity = registry.get("siteId")
+    if identity != marker.get("siteId") and ("previousSiteId" not in marker or
+                                             identity != marker["previousSiteId"]):
+        raise RecoveryFailed("卷与公开清单的站点身份不一致")
+    if identity is not None:
+        catalog = json.loads((volume.snapshot_dir(current) / "catalog.json").read_bytes())
+        if catalog.get("siteId") != identity:
+            raise RecoveryFailed("目录与公开清单的站点身份不一致")
+        if sorted(catalog["deleted"]) != sorted(n["id"] for n in store.list_namespaces()
+                                                 if n["status"] == "deleted"):
+            raise RecoveryFailed("目录与数据库的删除记录不一致")
     _logical_db_registry(store.conn, registry, blocked)
     if (store.get_site_state("archived_profiles") or {}) != registry.get("archivedProfiles", {}):
         raise RecoveryFailed("归档版本与快照不一致")
-    if committed is None:
+    if committed is None and backfill:
         store.set_site_state(COMMITTED_KEY, current)
         store.conn.commit()
     return current

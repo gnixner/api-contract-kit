@@ -86,7 +86,8 @@ class VolumeCase:
         self.admin_account, self.admin_token_id, self.admin_plain = \
             self.engine.bootstrap_admin("管理员甲")
         self.admin = self.engine.authenticate(self.admin_plain)
-        self.engine.core_upgrade(self.admin, fictional_core_zip())
+        self.core_blob = fictional_core_zip()
+        self.engine.core_upgrade(self.admin, self.core_blob)
 
     def invite(self, label="作者乙", make_admin=False):
         account, plain = self.engine.create_account(self.admin, label, make_admin=make_admin)

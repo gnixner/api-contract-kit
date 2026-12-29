@@ -12,7 +12,7 @@
 | 制作或发布 Profile | [制作指南](../skills/api-contract-kit/references/builder.md) · [作者指南](../skills/api-contract-kit/references/author.md) | [项目交付与站点接入](profile/contribution.md) |
 | 启动与维护注册表 | [Server](../server/README.md) · [API 契约](server/api.md) | [运维与恢复](server/operations.md) · [服务专项验收](server/acceptance.md) |
 | 构建与检查站点 | [Site](../site/README.md) | [站点专项验收](site/acceptance.md) |
-| 部署和发行 | [部署与切换](delivery/deployment.md) | [历史静态发行与恢复](delivery/release-lifecycle.md) |
+| 部署和发行 | [部署、换机与源站核验](delivery/deployment.md) | [历史静态发行与恢复](delivery/release-lifecycle.md) |
 | 维护仓库 | [维护规则](../AGENTS.md) · [维护指南](maintenance/README.md) | [目录规范](maintenance/repository-conventions.md) · [文档规范](maintenance/documentation.md) · [全仓验收](maintenance/acceptance.md) |
 
 ## 规则归属

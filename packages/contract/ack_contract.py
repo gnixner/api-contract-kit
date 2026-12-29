@@ -100,6 +100,33 @@ def check_metadata(values, field="metadata"):
             check_metadata(value, field)
 
 
+def check_package_group(group):
+    """Only a validated package SHA-256 is binary data, not free-form text."""
+    check_metadata({key: value for key, value in group.items() if key != "versions"})
+    for number, item in group["versions"].items():
+        check_text(number, "version")
+        need(isinstance(item["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]),
+             "包摘要格式错误")
+        check_metadata({key: value for key, value in item.items() if key != "sha256"})
+
+
+def site_id(value):
+    need(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value), "注册表身份无效")
+    return value
+
+
+def check_registry_metadata(registry):
+    if "siteId" in registry:
+        site_id(registry["siteId"])
+    check_metadata({key: value for key, value in registry.items()
+                    if key not in ("core", "profiles", "archivedProfiles", "siteId")}, "registry")
+    check_package_group(registry["core"])
+    for section in ("profiles", "archivedProfiles"):
+        for name, group in registry.get(section, {}).items():
+            check_text(name, "registry")
+            check_package_group(group)
+
+
 def check_disclosure(files, historical=False):
     for name, data in files.items():
         need(name == "profile.json" or re.fullmatch(r"[a-zA-Z0-9_-]{1,80}\.md", name),

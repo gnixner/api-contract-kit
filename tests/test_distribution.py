@@ -153,6 +153,47 @@ class Distribution(unittest.TestCase):
         self.assertEqual(self.call("install",PROFILE,"--version",self.old)["active"],self.old)
         self.assertEqual(self.call("update",PROFILE)["active"],self.new)
 
+    def test_migrate_source_checks_all_versions_and_preserves_project_binding(self):
+        self.call("update", PROFILE)
+        binding = self.work / ".api-contract-kit.json"
+        write(binding, {"schemaVersion": 1, "profile": PROFILE, "profileVersion": self.old})
+        old_binding = binding.read_bytes()
+        state = self.app / ".manager/state.json"
+        before = state.read_bytes()
+        mirror = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(self.latest)))
+        self.addCleanup(mirror.server_close)
+        Thread(target=mirror.serve_forever, daemon=True).start()
+        self.addCleanup(mirror.shutdown)
+        target = f"http://127.0.0.1:{mirror.server_port}/registry.json"
+        checksum = m.digest((self.latest / "registry.json").read_bytes())
+        args = ("migrate-source", "--source", self.remote, "--registry", target,
+                "--allow-http", "--registry-sha256", checksum)
+        preview = self.call(*args)
+        self.assertFalse(preview["applied"])
+        self.assertEqual(len(preview["versions"]), 2)
+        self.assertEqual(state.read_bytes(), before)
+        self.call(*args[:-1], "0" * 64, "--apply", ok=False)
+        self.assertEqual(state.read_bytes(), before)
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "registry"
+            shutil.copytree(self.latest, copy)
+            (copy / self.group[self.old]["url"]).write_bytes(b"changed")
+            other = ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Handler, directory=str(copy)))
+            self.addCleanup(other.server_close)
+            Thread(target=other.serve_forever, daemon=True).start()
+            self.addCleanup(other.shutdown)
+            bad = f"http://127.0.0.1:{other.server_port}/registry.json"
+            self.call(*(bad if arg == target else arg for arg in args), "--apply", ok=False)
+            self.assertEqual(state.read_bytes(), before)
+        self.assertTrue(self.call(*args, "--apply")["applied"])
+        result = self.call("resolve", "--project", self.work)
+        self.assertEqual((result["version"], result["source"]), (self.old, target))
+        self.assertEqual(binding.read_bytes(), old_binding)
+        self.assertEqual(self.call("status")["config"]["registry"], target)
+        self.assertEqual(self.call("check")["profiles"][PROFILE]["active"], self.new)
+        self.call("configure", "--offline")
+        self.assertEqual(self.call("status")["config"], {"autoCheck": False})
+
     def test_registry_sources_are_isolated(self):
         before = self.call("status")["profiles"]
         self.call("configure", "--registry", self.remote.replace("/registry.json", "/./registry.json"), "--allow-http")

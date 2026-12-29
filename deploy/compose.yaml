@@ -1,0 +1,30 @@
+name: ${ACK_PROJECT:-api-contract-kit}
+services:
+  registry:
+    image: ${ACK_REGISTRY_IMAGE:?set ACK_REGISTRY_IMAGE}
+    pull_policy: never
+    restart: unless-stopped
+    command: ["--prefix", "${ACK_PREFIX:-/mirror/}", "${ACK_ADMIN_MODE:---no-admin-api}"]
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
+    networks: [backend]
+  site:
+    image: ${ACK_SITE_IMAGE:?set ACK_SITE_IMAGE}
+    pull_policy: never
+    restart: unless-stopped
+    command: ["--prefix", "${ACK_PREFIX:-/mirror/}", "--upstream", "http://registry:8080${ACK_PREFIX:-/mirror/}"]
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
+    depends_on: [registry]
+    networks: [backend]
+networks:
+  backend:
+    internal: true

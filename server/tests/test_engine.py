@@ -70,6 +70,37 @@ class AuthTest(Base):
         with self.assertRaises(Forbidden):
             self.engine.authenticate(plain2)
 
+    def test_access_revocation_blocks_replay_and_result_and_preserves_other_projects(self):
+        owner = self.case.invite("作者")[1]
+        maintainer = self.case.invite("维护者")[1]
+        for pid in ("sample", "other"):
+            self.case.publish(owner, pid, "1.0.0")
+            self.engine.set_access(owner, pid, maintainer.account_id, True)
+        self.engine.update_metadata(owner, "sample", maintainers=["公开署名"])
+        blob = profile_zip(self.engine, "sample", "1.1.0")
+        args = (maintainer, "sample", "1.1.0", blob, "original", digest(blob))
+        result = self.engine.publish_version(*args)
+        self.engine.set_access(owner, "sample", maintainer.account_id, False)
+        with self.assertRaises(Forbidden):
+            self.engine.publish_version(*args)
+        with self.assertRaises(Forbidden):
+            self.engine.get_operation(maintainer, result["operation"])
+        self.assertEqual(self.engine.profile_status(owner, "sample")["maintainers"], ["公开署名"])
+        self.assertEqual(self.engine.identity(maintainer)["maintained"], ["other"])
+        self.engine.delete(owner, "other", confirm=True)
+        self.assertEqual(self.engine.identity(maintainer)["maintained"], [])
+
+    def test_revocation_between_preflight_and_commit(self):
+        owner = self.case.invite("作者")[1]
+        maintainer = self.case.invite("维护者")[1]
+        self.case.publish(owner, "sample", "1.0.0")
+        self.engine.set_access(owner, "sample", maintainer.account_id, True)
+        current = self.engine.volume.read_current()
+        self.engine.hooks["after_stage"] = lambda _: self.engine.set_access(owner, "sample", maintainer.account_id, False)
+        with self.assertRaises(Forbidden):
+            self.engine.publish_version(maintainer, "sample", "1.1.0", profile_zip(self.engine, "sample", "1.1.0"))
+        self.assertEqual(self.engine.volume.read_current(), current)
+
     def test_collaborator_scope(self):
         owner = self.case.invite("所有者")[1]
         self.case.publish(owner, "acme-alpha", "1.0.0")

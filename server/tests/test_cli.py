@@ -1,10 +1,12 @@
 """End-to-end admin CLI test via subprocess on a temporary volume."""
+from io import StringIO
 import json
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -34,6 +36,45 @@ class CliTest(unittest.TestCase):
             result = self.run_cli(cmd, flag, "-", *extra, ok=False)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("私有交互终端", result.stderr)
+
+    def test_remote_refuses_noninteractive_and_local_operations(self):
+        for url, command in (
+                ("http://example.test/registry.json", ["accounts", "--token", "-"]),
+                ("https://example.test/registry.json", ["accounts", "--token", "-"]),
+                ("https://example.test/registry.json", ["inspect"]),
+                ("https://example.test/registry.json", ["accounts", "--token", "test-only"])):
+            result = subprocess.run([sys.executable, "-B", ADMIN, "--registry", url, *command],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(result.stdout)
+            self.assertNotIn("test-only", result.stderr)
+        self.assertFalse(Path(self.volume).exists())
+
+    def test_remote_issuance_never_writes_secrets_to_redirected_stdout(self):
+        import admin
+        url = "https://registry.example.test/registry.json"
+        token = "ack_" + "z" * 64
+        for command, flags in (
+                ("invite", ["--label", "作者", "--token", "-"]),
+                ("issue", ["--account", "author", "--admin-token", "-"]),
+                ("role", ["--account", "author", "--role", "admin", "--confirm", "author", "--token", "-"])):
+            for mode in ("--registry", "--site"):
+                with self.subTest(command=command, mode=mode):
+                    stdout, stderr = StringIO(), StringIO()
+                    stderr.isatty = lambda: True
+                    args = [mode, url if mode == "--registry" else "sample", command]
+                    args.extend(flags if mode == "--registry" else flags[:-2])
+                    public = {"account": "author", "tokenId": "token-id"}
+                    with patch.object(sys.stdin, "isatty", return_value=True), \
+                            patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr), \
+                            patch.object(admin.getpass, "getpass", return_value="test-only"), \
+                            patch.object(admin.ack_credentials, "load_site", return_value=(
+                                url, "test-only", {"admin": True, "capabilities": ["admin-api"]})), \
+                            patch.object(admin.remote, "request", return_value={**public, "token": token}):
+                        admin.main(args)
+                    self.assertFalse(token in stdout.getvalue(), "令牌泄漏到标准输出")
+                    self.assertEqual(json.loads(stdout.getvalue()), public)
+                    self.assertEqual(stderr.getvalue().count(token), 1)
 
     def test_account_and_token_visibility(self):
         out = self.run_cli("init").stdout

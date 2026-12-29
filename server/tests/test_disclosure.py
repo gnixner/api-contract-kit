@@ -42,6 +42,23 @@ class Disclosure(unittest.TestCase):
         with self.engine.session() as (_, store):
             self.assertIsNone(store.get_namespace("sample"))
 
+    def test_package_digest_is_not_a_phone_number(self):
+        digits = "138" + "0" * 8
+        entry = {"sha256": "ab" + digits + "c" * 51, "name": "示例"}
+        group = {"latest": "1.0.0", "versions": {"1.0.0": entry}}
+        registry = {"core": group, "profiles": {"example": group}, "archivedProfiles": {}}
+        contract.check_registry_metadata(registry)
+        contract.check_package_group(group)
+        entry["name"] = digits
+        with self.assertRaisesRegex(contract.DisclosureError, "personal"):
+            contract.check_registry_metadata(registry)
+        entry["name"] = "示例"
+        entry["sha256"] = digits
+        with self.assertRaises(ValueError):
+            contract.check_package_group(group)
+        with self.assertRaisesRegex(contract.DisclosureError, "personal"):
+            contract.check_metadata({"sha256": "ab" + digits + "c" * 51})
+
     def test_escaped_json_and_metadata(self):
         self.case.publish(self.owner, "sample", "1.0.0")
         generation = self.volume.read_current()
@@ -89,6 +106,7 @@ class Disclosure(unittest.TestCase):
             backup.export_backup(self.volume, Path(tmp) / "export")
             backup.restore_backup(Path(tmp) / "export", Path(tmp) / "restored")
             with Engine(Path(tmp) / "restored").open() as restored:
+                restored.set_writes_paused(self.admin, False)
                 restored.publish_version(self.owner, "sample", "1.2.0",
                                          profile_zip(restored, "sample", "1.2.0"))
                 versions = restored.volume.read_registry(restored.volume.read_current())["profiles"]["sample"]

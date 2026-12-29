@@ -52,7 +52,9 @@ python3 scripts/manage.py check --project "<项目根目录>"
 
 ## 创建自己的 Profile
 
-发布和维护自己的配置请读[作者指南](references/author.md)。作者操作使用独立的 author.py，按操作指定可信注册表和授权范围。
+同一注册表换机后，按[换址步骤](references/management.md#同一注册表换址)核对已安装版本和新地址。
+
+发布和维护配置请读[作者指南](references/author.md)。同一凭据目录按服务端 siteId 绑定一个账号，按项目授权维护权限。作者操作使用独立的 author.py，按操作指定可信注册表和授权范围。
 
 在 PROFILE.md 开头用「特性」概括项目的接口核查任务。格式见[配置规范](references/profile-spec.md)。
 

@@ -64,7 +64,7 @@ python3 -B scripts/acceptance.py --record "$RECORD" --archive "$ARCHIVE"
 
 - [服务与作者流程](../server/acceptance.md)覆盖独立服务、权限、发布、撤回、恢复和反代。
 - [站点交互](../site/acceptance.md)覆盖版本、阅读、搜索、缓存、键盘和窄屏。
-- [容器与部署](../delivery/deployment.md)覆盖镜像、独立服务、站点和切换。
+- [容器与部署](../delivery/deployment.md)覆盖镜像、独立服务、换机和切换。源站核验只在明确授权的环境单独运行。
 
 ## 公开边界验收
 

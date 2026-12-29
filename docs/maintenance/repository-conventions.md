@@ -43,6 +43,8 @@ api-contract-kit/
     export_public.py
     serve.py
     sync_contract.py
+  deploy/
+    compose.yaml
   tests/
   docs/
     README.md
@@ -92,6 +94,8 @@ api-contract-kit/
 | packages/contract/ | 共享协议与安全检查的唯一源码 | 业务分支与运行状态 |
 | profiles/<profile-id>/ | 受限工作区历史源，项目方在独立目录维护新版本 | 核心副本、运行脚本、凭据、业务需求附件、安装状态 |
 | config/ | 受限维护库的静态发行、交接示例及排除配置 | 安装后的 .manager 状态、认证秘密 |
+| packages/contract/ack_credentials.py | Skill 和远程管理 CLI 共享的站点凭据读取、校验与写入规则 | 真实凭据文件和站点配置 |
+| deploy/ | 通用部署模板，变量由部署环境提供 | 真实主机配置、凭据、卷和运行记录 |
 | 根 scripts/ | 源码校验、核心打包、站点构建及维护命令 | 业务接口实现、直接复制的核心工具副本 |
 | tests/ | 通用工具的自动化测试和临时环境夹具 | 真实项目凭据、生产业务数据及需要人工上传的包 |
 | 根 docs/ | 仓库维护、目录规范、配置交付、发布部署及验证说明 | 要分发给所有安装者的核心规则副本 |
@@ -104,7 +108,7 @@ api-contract-kit/
 
 同名 docs/ 和 scripts/ 位于根目录与核心目录时，按是否随核心安装区分职责。不要为消除同名而合并两层。
 
-server/ 与 site/ 是独立交付组件，各自持有 README 与修订记录，版本独立于核心版本。服务及作者流程测试位于 server/tests/，浏览器验收位于 site/tests/。根 scripts/acceptance.py 负责本地跨组件验收，根 tests/ 覆盖核心及离线工具。site/renderer.py 与 site/serve.py 提供独立只读站点。scripts/serve.py 组合运行，scripts/export_public.py 生成公开候选。
+server/ 与 site/ 是独立交付组件，各自持有 README 与修订记录，版本独立于核心版本。服务及作者流程测试位于 server/tests/，浏览器验收位于 site/tests/。根 scripts/acceptance.py 负责本地跨组件验收，scripts/verify_origin.py 负责独立的只读线上核验，scripts/render_proxy.py 生成项目专用反代配置，根 tests/ 覆盖核心及离线工具。site/renderer.py 与 site/serve.py 提供独立只读站点。scripts/serve.py 组合运行，scripts/export_public.py 生成公开候选。
 
 site/src/ 下的 TypeScript、CSS 文件使用小写 kebab-case。site/node_modules/ 和 site/dist/ 仅放依赖与构建产物，排除在源码校验和 Git 之外。站点依赖由 site/package.json 与 site/pnpm-lock.yaml 管理。
 

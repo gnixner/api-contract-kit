@@ -27,7 +27,7 @@ import manage
 excluded = ("/Users/", "/home/", "127.0.0.1:", "http://" + "192.168.", "http://" + "10.")
 
 common = {p: skill / p for p in (
-    "scripts/ack_contract.py", "scripts/author.py", "references/author.md",
+    "scripts/ack_credentials.py", "scripts/ack_contract.py", "scripts/author.py", "references/author.md",
     "scripts/profile_tool.py", "scripts/core_tool.py", "references/consumer.md", "references/builder.md", "assets/consumer.md",
     "SKILL.md", "README.md", "references/management.md", "scripts/manage.py", "references/evidence-rules.md", "references/documentation-rules.md",
     "references/profile-spec.md", "references/review-checklist.md",

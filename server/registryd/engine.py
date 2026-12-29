@@ -40,7 +40,6 @@ from . import statecheck
 from .util import check_version, digest, dumps, utcnow
 from .volume import Volume, WriteLock
 
-IDEM_RETENTION_DAYS = 30
 TOKEN_PREFIX = "ack_"
 TOKEN_BYTES = 48
 BASE_FILES = contract.SOURCE_FILES
@@ -59,17 +58,15 @@ class Actor:
     def is_owner_token(self):
         return self.namespace is None
 
-    def can_write(self, ns):
-        if self.is_admin and self.is_owner_token:
+    def can_write(self, store, ns):
+        if self.namespace is not None:
+            return self.namespace == ns["id"]
+        if self.can_administer(ns):
             return True
-        if self.is_owner_token:
-            return ns["owner_account_id"] == self.account_id
-        return self.namespace == ns["id"]
+        grant = store.profile_access(ns["id"], self.account_id)
+        return grant is not None and grant["revoked_at"] is None
 
     def can_administer(self, ns):
-        """Owner-only lifecycle operations: deprecate/activate/delete/collaborators."""
-        if self.is_admin and self.is_owner_token:
-            return True
         return self.is_owner_token and ns["owner_account_id"] == self.account_id
 
 
@@ -124,11 +121,12 @@ def _materialize_action(store, action, payload, account_id):
                 store.add_reserved_id(pid, "historical")
     elif action in ("deprecate", "activate", "takedown"):
         store.set_namespace_status(payload["id"], payload["status"])
-    elif action == "delete":
+    elif action in ("delete", "takedown_hard"):
         if store.get_namespace(payload["id"]) is not None and \
                 store.get_namespace(payload["id"])["status"] != "deleted":
             store.set_namespace_status(payload["id"], "deleted")
         store.revoke_tokens_for(namespace=payload["id"], reason="profile deleted")
+        store.conn.execute("DELETE FROM profile_access WHERE namespace=?", (payload["id"],))
         replacements = store.get_site_state("replacements") or {}
         retired = store.get_site_state("replacements_retired") or {}
         changed = False
@@ -150,6 +148,9 @@ def _materialize_action(store, action, payload, account_id):
     elif action == "update_metadata":
         store.set_namespace_metadata(payload["id"], payload["display_name"],
                                      payload["description"], payload["tags"], payload.get("maintainers", []))
+    elif action == "site_upgrade":
+        # Only the public identity changes. The volume marker is already durable.
+        return
     elif action == "core_upgrade":
         if store.get_core_version(payload["version"]) is None:
             store.add_core_version(payload["version"], payload["filename"],
@@ -188,6 +189,17 @@ class Candidate:
     def writes(self):
         """[(category, *parts, filename, data)] for the private package store."""
         return ()
+
+
+class SiteUpgrade(Candidate):
+    action = "site_upgrade"
+
+    def apply(self, registry, packages):
+        # The normal snapshot builder includes the new volume identity.
+        pass
+
+    def intent(self):
+        return {}
 
 
 class Engine:
@@ -229,15 +241,20 @@ class Engine:
     def recover(self):
         """Public recovery: takes the lock itself (startup and CLI use)."""
         with WriteLock(self.volume.path):
+            marker = self.volume.begin_upgrade()
             with self.session() as (conn, _):
                 dbm.migrate(conn)
             self._recover_locked()
             with self.session() as (conn, store):
-                statecheck.verify_committed_state(self.volume, store, disclosure=True)
-                conn.execute("DELETE FROM operations WHERE status != 'pending'"
-                             " AND julianday(created_at) < julianday('now', '-%d days')"
-                             % IDEM_RETENTION_DAYS)
+                current = statecheck.verify_committed_state(self.volume, store, disclosure=True)
                 conn.commit()
+            if "previousSiteId" in marker:
+                if current and self.volume.read_registry(current).get("siteId") != marker["siteId"]:
+                    self._commit_locked(Actor("@migration", None), "site_upgrade", "", None, None,
+                                        lambda store: SiteUpgrade())
+                self.volume.finish_upgrade(marker)
+                with self.session() as (_, store):
+                    statecheck.verify_committed_state(self.volume, store)
 
     def _recover_locked(self):
         """Settle pending operations. Caller must hold the write lock.
@@ -300,7 +317,8 @@ class Engine:
     def authenticate(self, token_value):
         if not isinstance(token_value, str) or not token_value.startswith(TOKEN_PREFIX):
             raise Unauthorized("令牌格式不正确")
-        with self.session() as (conn, store):
+        # Serialize usage timestamps with export and read-only inspection.
+        with WriteLock(self.volume.path), self.session() as (conn, store):
             row = store.find_token(digest(token_value.encode("utf-8")))
             if row is None:
                 raise Unauthorized("令牌无效")
@@ -313,8 +331,9 @@ class Engine:
                 raise Unauthorized("令牌归属账号不存在")
             if account["status"] != "active":
                 raise Forbidden("账号已冻结")
-            store.touch_token(row["id"])
-            conn.commit()
+            if not store.get_site_state("writes_paused", False):
+                store.touch_token(row["id"])
+                conn.commit()
             return Actor(account["id"], row["id"], namespace=row["namespace"],
                          is_admin=bool(account["is_admin"]) and row["namespace"] is None)
 
@@ -329,6 +348,24 @@ class Engine:
         return self._locked_write(actor, lambda store: self._replay(
             store, actor, idem_key, request_hash))
 
+    def _check_operation_access(self, store, actor, operation):
+        action, target = operation["action"], operation["target"]
+        if actor.namespace and (target != actor.namespace or action not in ("publish_version", "update_metadata")):
+            raise Forbidden("令牌范围不匹配")
+        if action in ("issue", "revoke") and not actor.is_admin:
+            if not actor.can_administer(self._require_namespace(store, target)):
+                raise Forbidden("仅所有者可查询该令牌操作")
+        if action in ("publish_version", "update_metadata"):
+            ns = self._require_namespace(store, target)
+            if not actor.can_write(store, ns):
+                raise Forbidden("已失去该配置的维护权限")
+        elif action in ("access.grant", "access.revoke", "deprecate", "activate", "delete", "publish"):
+            if not actor.can_administer(self._require_namespace(store, target)):
+                raise Forbidden("仅拥有者可查询该操作")
+        elif action in ("account.invite", "account.frozen", "account.active", "account.role",
+                        "core_upgrade", "takedown", "takedown_hard", "withdraw_version", "import_site"):
+            self.require_admin(actor)
+
     def _replay(self, store, actor, idem_key, request_hash):
         """Unified idempotent entry for every write op: replay before any business
         check that flips after the first success. Returns the stored response or
@@ -341,9 +378,7 @@ class Engine:
         prior = store.find_idempotent(actor.account_id, idem_key)
         if prior is None:
             return None
-        if actor.namespace and (prior["target"] != actor.namespace or
-                                prior["action"] not in ("publish_version", "update_metadata")):
-            raise Forbidden("令牌范围不匹配")
+        self._check_operation_access(store, actor, prior)
         if prior["request_hash"] != request_hash:
             raise IdempotencyConflict("同幂等键绑定了不同的请求内容")
         if prior["status"] == "done":
@@ -352,7 +387,25 @@ class Engine:
             raise Conflict("同键操作此前未成功完成，请更换幂等键后重试")
         raise IdempotencyConflict("同幂等键的操作仍在进行中")
 
-    def _locked_write(self, actor, fn):
+    def set_writes_paused(self, actor, paused):
+        """Local maintenance only. A pause survives restarts and is carried in exports."""
+        self.require_admin(actor)
+
+        def change(store):
+            if store.get_site_state("writes_paused", False) != paused:
+                store.set_site_state("writes_paused", paused)
+                store.audit(actor.account_id, actor.token_id, None,
+                            "migration.pause" if paused else "migration.resume", {})
+            return {"writesPaused": paused, "current": self.volume.read_current()}
+
+        return self._locked_write(actor, change, maintenance=True)
+
+    @staticmethod
+    def _require_writable(store):
+        if store.get_site_state("writes_paused", False):
+            raise Unavailable("迁移期间已停写", "writes_paused")
+
+    def _locked_write(self, actor, fn, *, maintenance=False):
         """Unified entry for permission-management writes: lock -> recover ->
         re-authenticate -> validate + write in ONE transaction (no lock release
         between check and write). fn(store) returns the result."""
@@ -361,6 +414,8 @@ class Engine:
             self._reauthenticate(actor)
             with self.session() as (conn, store):
                 statecheck.verify_committed_state(self.volume, store)
+                if not maintenance:
+                    self._require_writable(store)
                 result = fn(store)
                 conn.commit()
                 return result
@@ -373,104 +428,112 @@ class Engine:
         with WriteLock(self.volume.path):  # step 2
             self._recover_locked()
             self._reauthenticate(actor)
+            return self._commit_locked(actor, action, target, idem_key, request_hash, prepare)
+
+    def _commit_locked(self, actor, action, target, idem_key, request_hash, prepare):
+        """Publish under the existing lock, including the one-time format upgrade."""
+        with self.session() as (conn, store):
+            self._hook("after_lock")
+            if action != "site_upgrade":
+                self._require_writable(store)
+            statecheck.verify_committed_state(self.volume, store)
+            replay = self._replay(store, actor, idem_key, request_hash)
+            if replay is not None:
+                return replay
+            candidate = _map_validation_error(prepare, store)
+            if isinstance(candidate, dict):
+                # An unchanged version is still a successful keyed request.
+                if idem_key is not None:
+                    self._record_completed(store, actor, action, target, idem_key,
+                                           request_hash, candidate)
+                    conn.commit()
+                return candidate
+            generation = self.volume.next_generation()
+            registry, packages = self._build_registry(store)
+            candidate.apply(registry, packages)
+            # Historical imports replace the document, never the target site identity.
+            registry["siteId"] = self.volume.format_info()["siteId"]
+            # step 3: packages, snapshot, self-verify by re-reading from disk
+            written = {}
+            for item in candidate.writes():
+                category, parts, filename, data = item[0], item[1:-2], item[-2], item[-1]
+                self.volume.store_package(category, *parts, filename, data=data)
+                url = "%s/%s/%s" % (category, "/".join(parts), filename)
+                written[url] = self.volume.package_digest(category, *parts, filename)
+            if written != {k: packages[k] for k in written}:
+                raise RecoveryFailed("快照包映射与私有包库不一致")
+            manifest = {"format": 1, "generation": generation, "createdAt": utcnow(),
+                        "reason": action, "actor": actor.account_id,
+                        "registrySha256": digest(dumps(registry)),
+                        "packages": {k: packages[k] for k in sorted(packages)}}
+            previous = self.volume.read_current()
+            old = self.volume.read_manifest(previous) if previous else {}
+            deleted = set(old.get("deleted", []))
+            deleted.update(set(old.get("packages", {})) - packages.keys())
+            for ns in store.list_namespaces():
+                if ns["status"] == "deleted":
+                    deleted.update("profiles/{}/{}/{}".format(ns["id"], v["version"], v["filename"])
+                                   for v in store.list_versions(ns["id"]))
+            manifest["deleted"] = sorted(deleted)
+            from .catalog import build
+            catalog = build(self.volume, store, registry, generation, candidate.intent(), action)
+            manifest["catalogSha256"] = digest(catalog)
+            registry_bytes = dumps(registry)
+            sums = dict(packages, **{"registry.json": digest(registry_bytes)})
+            checksums = "".join(f"{sums[key]}  {key}\n" for key in sorted(sums)).encode()
+            manifest["sumsSha256"] = digest(checksums)
+            manifest_bytes = dumps(manifest)
+            self.volume.write_snapshot(generation, registry_bytes, manifest_bytes)
+            snap = self.volume.snapshot_dir(generation)
+            from .util import persist_bytes
+            persist_bytes(snap / "catalog.json", catalog)
+            persist_bytes(snap / "SHA256SUMS", checksums)
+            if digest((snap / "registry.json").read_bytes()) != manifest["registrySha256"]:
+                raise RecoveryFailed("快照写入后自校验失败")
+            statecheck.verify_snapshot_files(self.volume, generation, disclosure=True)
+            self._hook("after_snapshot")
+            # step 4: intent only -- operation record carries generation,
+            # materialization payload and the pre-generated response
+            op_id = uuid.uuid4().hex
+            response = {"operation": op_id, "action": action, "target": target,
+                        "generation": generation, "result": candidate.result}
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                store.insert_operation(op_id, actor.account_id, action, target,
+                                       idem_key, request_hash, candidate.intent(),
+                                       generation, response)
+                store.audit(actor.account_id, actor.token_id, target, action + ".intent",
+                            candidate.audit_detail)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+            self._hook("after_db_intent")
+        # step 5: the single public switch
+        try:
+            self.volume.write_current(generation)
+        except OSError as exc:
+            raise Unavailable("代次指针写入失败，提交挂起，需要恢复: %s" % exc)
+        self._hook("after_switch")
+        # step 6: materialize + finalize; failure refuses further writes
+        try:
             with self.session() as (conn, store):
-                self._hook("after_lock")
-                statecheck.verify_committed_state(self.volume, store)
-                replay = self._replay(store, actor, idem_key, request_hash)
-                if replay is not None:
-                    return replay
-                candidate = _map_validation_error(prepare, store)
-                if isinstance(candidate, dict):
-                    # An unchanged version is still a successful keyed request.
-                    if idem_key is not None:
-                        self._record_completed(store, actor, action, target, idem_key,
-                                               request_hash, candidate)
-                        conn.commit()
-                    return candidate
-                generation = self.volume.next_generation()
-                registry, packages = self._build_registry(store)
-                candidate.apply(registry, packages)
-                # step 3: packages, snapshot, self-verify by re-reading from disk
-                written = {}
-                for item in candidate.writes():
-                    category, parts, filename, data = item[0], item[1:-2], item[-2], item[-1]
-                    self.volume.store_package(category, *parts, filename, data=data)
-                    url = "%s/%s/%s" % (category, "/".join(parts), filename)
-                    written[url] = self.volume.package_digest(category, *parts, filename)
-                if written != {k: packages[k] for k in written}:
-                    raise RecoveryFailed("快照包映射与私有包库不一致")
-                manifest = {"format": 1, "generation": generation, "createdAt": utcnow(),
-                            "reason": action, "actor": actor.account_id,
-                            "registrySha256": digest(dumps(registry)),
-                            "packages": {k: packages[k] for k in sorted(packages)}}
-                previous = self.volume.read_current()
-                old = self.volume.read_manifest(previous) if previous else {}
-                deleted = set(old.get("deleted", []))
-                deleted.update(set(old.get("packages", {})) - packages.keys())
-                for ns in store.list_namespaces():
-                    if ns["status"] == "deleted":
-                        deleted.update("profiles/{}/{}/{}".format(ns["id"], v["version"], v["filename"])
-                                       for v in store.list_versions(ns["id"]))
-                manifest["deleted"] = sorted(deleted)
-                from .catalog import build
-                catalog = build(self.volume, store, registry, generation, candidate.intent(), action)
-                manifest["catalogSha256"] = digest(catalog)
-                registry_bytes = dumps(registry)
-                sums = dict(packages, **{"registry.json": digest(registry_bytes)})
-                checksums = "".join(f"{sums[key]}  {key}\n" for key in sorted(sums)).encode()
-                manifest["sumsSha256"] = digest(checksums)
-                manifest_bytes = dumps(manifest)
-                self.volume.write_snapshot(generation, registry_bytes, manifest_bytes)
-                snap = self.volume.snapshot_dir(generation)
-                from .util import persist_bytes
-                persist_bytes(snap / "catalog.json", catalog)
-                persist_bytes(snap / "SHA256SUMS", checksums)
-                if digest((snap / "registry.json").read_bytes()) != manifest["registrySha256"]:
-                    raise RecoveryFailed("快照写入后自校验失败")
-                statecheck.verify_snapshot_files(self.volume, generation, disclosure=True)
-                self._hook("after_snapshot")
-                # step 4: intent only -- operation record carries generation,
-                # materialization payload and the pre-generated response
-                op_id = uuid.uuid4().hex
-                response = {"operation": op_id, "action": action, "target": target,
-                            "generation": generation, "result": candidate.result}
                 conn.execute("BEGIN IMMEDIATE")
                 try:
-                    store.insert_operation(op_id, actor.account_id, action, target,
-                                           idem_key, request_hash, candidate.intent(),
-                                           generation, response)
-                    store.audit(actor.account_id, actor.token_id, target, action + ".intent",
+                    candidate.mutate_db(store, actor.account_id)
+                    store.finish_operation(op_id, "done", response=response)
+                    store.set_site_state(statecheck.COMMITTED_KEY, generation)
+                    store.audit(actor.account_id, actor.token_id, target, action,
                                 candidate.audit_detail)
                     conn.commit()
                 except BaseException:
                     conn.rollback()
                     raise
-                self._hook("after_db_intent")
-            # step 5: the single public switch
-            try:
-                self.volume.write_current(generation)
-            except OSError as exc:
-                raise Unavailable("代次指针写入失败，提交挂起，需要恢复: %s" % exc)
-            self._hook("after_switch")
-            # step 6: materialize + finalize; failure refuses further writes
-            try:
-                with self.session() as (conn, store):
-                    conn.execute("BEGIN IMMEDIATE")
-                    try:
-                        candidate.mutate_db(store, actor.account_id)
-                        store.finish_operation(op_id, "done", response=response)
-                        store.set_site_state(statecheck.COMMITTED_KEY, generation)
-                        store.audit(actor.account_id, actor.token_id, target, action,
-                                    candidate.audit_detail)
-                        conn.commit()
-                    except BaseException:
-                        conn.rollback()
-                        raise
-            except EngineError:
-                raise
-            except Exception as exc:
-                raise Unavailable("代次已切换但落定失败，已拒绝后续写入，需要恢复: %s" % exc)
-            self._hook("after_finalize")
+        except EngineError:
+            raise
+        except Exception as exc:
+            raise Unavailable("代次已切换但落定失败，已拒绝后续写入，需要恢复: %s" % exc)
+        self._hook("after_finalize")
         return response
 
     # -- registry building ----------------------------------------------------
@@ -635,7 +698,7 @@ class Engine:
         _map_validation_error(check_version, version)
         with self.session() as (_, store):
             ns = self._require_namespace(store, ns_id)
-            if not actor.can_write(ns):
+            if not actor.can_write(store, ns):
                 raise Forbidden("没有该配置的写权限")
             if ns["status"] == "deleted":
                 raise Gone("配置已删除且不可恢复: " + ns_id)
@@ -652,7 +715,7 @@ class Engine:
                 raise NotFound("配置不存在: " + ns_id)
             if fresh["status"] == "deleted":
                 raise Gone("配置已删除且不可恢复: " + ns_id)
-            if not actor.can_write(fresh):
+            if not actor.can_write(store, fresh):
                 raise Forbidden("没有该配置的写权限")
             if not contract.compatible(meta["compatibleCore"], self._current_core(store)):
                 raise ValidationFailed("Profile 与当前核心不兼容")
@@ -714,7 +777,7 @@ class Engine:
             return replay
         with self.session() as (_, store):
             ns = self._require_namespace(store, ns_id)
-            if not actor.can_administer(ns):
+            if action != "takedown" and not actor.can_administer(ns):
                 raise Forbidden("仅所有者可执行 " + action)
             if ns["status"] == "deleted":
                 raise Gone("配置已删除且不可恢复: " + ns_id)
@@ -728,7 +791,7 @@ class Engine:
                 raise NotFound("配置不存在: " + ns_id)
             if fresh["status"] == "deleted":
                 raise Gone("配置已删除且不可恢复: " + ns_id)
-            if not actor.can_administer(fresh):
+            if action != "takedown" and not actor.can_administer(fresh):
                 raise Forbidden("仅所有者可执行 " + action)
             if fresh["status"] == target_status:
                 raise StateConflict("配置已是目标状态: " + target_status)
@@ -754,7 +817,9 @@ class Engine:
 
         return self._run(actor, action, ns_id, idem_key, request_hash, prepare)
 
-    def delete(self, actor, ns_id, confirm=False, idem_key=None, request_hash=None):
+    def delete(self, actor, ns_id, confirm=False, idem_key=None, request_hash=None, *, takedown=False):
+        if takedown:
+            self.require_admin(actor)
         replay = self._write_op(actor, idem_key, request_hash)
         if replay is not None:
             return replay
@@ -762,7 +827,7 @@ class Engine:
             raise ValidationFailed("删除不可逆，必须提供显式确认参数")
         with self.session() as (_, store):
             ns = self._require_namespace(store, ns_id)
-            if not actor.can_administer(ns):
+            if not takedown and not actor.can_administer(ns):
                 raise Forbidden("仅所有者可删除")
             if ns["status"] == "deleted":
                 raise Gone("配置已删除且不可恢复: " + ns_id)
@@ -774,11 +839,11 @@ class Engine:
                 raise NotFound("配置不存在: " + ns_id)
             if fresh["status"] == "deleted":
                 raise Gone("配置已删除且不可恢复: " + ns_id)
-            if not actor.can_administer(fresh):
+            if not takedown and not actor.can_administer(fresh):
                 raise Forbidden("仅所有者可删除")
 
             class Cand(Candidate):
-                action = "delete"
+                action = "takedown_hard" if takedown else "delete"
                 result = {"profile": ns_id, "status": "deleted"}
                 audit_detail = {"profile": ns_id, "note": "对外删除，私有保留"}
 
@@ -800,7 +865,7 @@ class Engine:
 
             return Cand()
 
-        return self._run(actor, "delete", ns_id, idem_key, request_hash, prepare)
+        return self._run(actor, "takedown_hard" if takedown else "delete", ns_id, idem_key, request_hash, prepare)
 
     def update_metadata(self, actor, ns_id, display_name=None, description=None,
                         tags=None, idem_key=None, request_hash=None, *, maintainers=None):
@@ -809,7 +874,7 @@ class Engine:
             return replay
         with self.session() as (_, store):
             ns = self._require_namespace(store, ns_id)
-            if not actor.can_write(ns):
+            if not actor.can_write(store, ns):
                 raise Forbidden("没有该配置的写权限")
             if ns["status"] == "deleted":
                 raise Gone("配置已删除且不可恢复: " + ns_id)
@@ -833,7 +898,7 @@ class Engine:
                 raise NotFound("配置不存在: " + ns_id)
             if fresh["status"] == "deleted":
                 raise Gone("配置已删除且不可恢复: " + ns_id)
-            if not actor.can_write(fresh):
+            if not actor.can_write(store, fresh):
                 raise Forbidden("没有该配置的写权限")
             new_name = fresh["display_name"] if display_name is None \
                 else str(display_name).strip()
@@ -874,6 +939,7 @@ class Engine:
         """First admin account at volume init; refused once any account exists."""
         with WriteLock(self.volume.path):
             with self.session() as (conn, store):
+                self._require_writable(store)
                 count = conn.execute("SELECT COUNT(*) c FROM accounts").fetchone()["c"]
                 if count:
                     raise StateConflict("卷已存在账号，不能重复引导管理员")
@@ -889,7 +955,74 @@ class Engine:
                 conn.commit()
         return account_id, token_id, plain
 
-    def create_account(self, admin, label, account_id=None, make_admin=False):
+    def set_access(self, owner, namespace, account_id, active, *, convert_legacy=False,
+                   idem_key=None, request_hash=None):
+        def change(store):
+            ns = self._require_namespace(store, namespace)
+            if not owner.can_administer(ns):
+                raise Forbidden("仅拥有者可管理维护权限")
+            if ns["status"] == "deleted":
+                raise Gone("配置已删除")
+            if idem_key:
+                prior = self._replay(store, owner, idem_key, request_hash)
+                if prior is not None:
+                    return prior
+            account = store.get_account(account_id)
+            if not account:
+                raise NotFound("目标账号不存在")
+            if account_id == owner.account_id or (active and account["status"] != "active"):
+                raise StateConflict("不能授权给自己或冻结账号")
+            if active and not convert_legacy and account_id in store.legacy_accounts(namespace):
+                raise StateConflict("已有旧协作者令牌，请确认转换")
+            revoked = store.revoke_tokens_for(account_id=account_id, namespace=namespace,
+                                             reason="access converted" if active else "access revoked")
+            store.set_profile_access(namespace, account_id, owner.account_id, active)
+            result = {"profile": namespace, "account": account_id, "active": active, "revokedTokens": revoked}
+            action = "access.grant" if active else "access.revoke"
+            if idem_key:
+                self._record_completed(store, owner, action, namespace, idem_key, request_hash, result)
+            store.audit(owner.account_id, owner.token_id, namespace, action, result)
+            return result
+
+        return self._locked_write(owner, change)
+
+    def set_role(self, admin, account_id, role, *, idem_key=None, request_hash=None):
+        self.require_admin(admin)
+        if role not in ("admin", "author") or account_id == admin.account_id:
+            raise StateConflict("角色无效或不能变更自身角色")
+
+        def change(store):
+            if idem_key:
+                prior = self._replay(store, admin, idem_key, request_hash)
+                if prior is not None:
+                    if role == "admin":
+                        raise IdempotencyConflict("管理员令牌已签发，请查询操作状态")
+                    return prior
+            account = store.get_account(account_id)
+            if not account:
+                raise NotFound("目标账号不存在")
+            promote = role == "admin"
+            if account["status"] != "active" or bool(account["is_admin"]) == promote:
+                raise StateConflict("账号已冻结或已是目标角色")
+            # The caller is a different live administrator, reauthenticated in the lock.
+            store.conn.execute("UPDATE accounts SET is_admin=? WHERE id=?", (int(promote), account_id))
+            result = {"account": account_id, "role": role}
+            if promote:
+                store.conn.execute(
+                    "UPDATE tokens SET revoked_at=?, revoked_reason='role changed' "
+                    "WHERE account_id=? AND namespace IS NULL AND revoked_at IS NULL",
+                    (utcnow(), account_id))
+                token_id, plain = uuid.uuid4().hex, new_token()
+                store.add_token(token_id, account_id, None, digest(plain.encode("utf-8")), "administrator")
+                result["tokenId"] = token_id
+            if idem_key:
+                self._record_completed(store, admin, "account.role", account_id, idem_key, request_hash, result)
+            store.audit(admin.account_id, admin.token_id, None, "account.role", result)
+            return {**result, "token": plain} if promote else result
+
+        return self._locked_write(admin, change)
+
+    def create_account(self, admin, label, account_id=None, make_admin=False, *, idem_key=None, request_hash=None):
         self.require_admin(admin)
         _map_validation_error(contract.check_metadata, label, "author")
         account_id = account_id or uuid.uuid4().hex[:12]
@@ -897,11 +1030,16 @@ class Engine:
         token_id = uuid.uuid4().hex
 
         def fn(store):
+            if idem_key and self._replay(store, admin, idem_key, request_hash):
+                raise IdempotencyConflict("账号已创建，请查询令牌状态")
             if store.get_account(account_id) is not None:
                 raise Conflict("账号已存在: " + account_id)
             store.create_account(account_id, label, is_admin=make_admin)
             store.add_token(token_id, account_id, None,
                             digest(plain.encode("utf-8")), "initial")
+            if idem_key:
+                self._record_completed(store, admin, "account.invite", account_id, idem_key, request_hash,
+                                       {"account": account_id, "tokenId": token_id})
             store.audit(admin.account_id, admin.token_id, None,
                         "account.invite", {"account": account_id, "label": label,
                                            "admin": make_admin})
@@ -924,15 +1062,15 @@ class Engine:
                     raise Forbidden("仅所有者可签发该配置的协作者令牌")
                 if ns["status"] == "deleted":
                     raise Gone("配置已删除且不可恢复: " + namespace)
-                if account["status"] != "active":
-                    raise StateConflict("协作者账号不可用")
+                if store.profile_access(namespace, account_id) is not None:
+                    raise StateConflict("该项目与账号已使用账号授权，请勿重复签发旧令牌")
             else:
                 self.require_admin(actor)
             if idem_key:
                 if self._replay(store, actor, idem_key, request_hash):
                     raise IdempotencyConflict("令牌已签发，请撤销后重新签发")
-                self._record_completed(store, actor, "issue", namespace, idem_key,
-                                        request_hash, {"tokenId": token_id})
+                self._record_completed(store, actor, "issue", namespace or account_id, idem_key,
+                                        request_hash, {"account": account_id, "tokenId": token_id})
             store.add_token(token_id, account_id, namespace,
                             digest(plain.encode("utf-8")), label)
             store.audit(actor.account_id, actor.token_id, namespace,
@@ -957,6 +1095,10 @@ class Engine:
                 raise Forbidden("令牌范围不匹配")
             if actor.namespace is not None:
                 raise Forbidden("协作者不能撤销令牌")
+            if namespace is not None:
+                ns = self._require_namespace(store, namespace)
+                if not actor.can_administer(ns):
+                    raise Forbidden("仅所有者可撤销该配置的协作者令牌")
             if not actor.is_admin:
                 if row["namespace"] is not None:
                     ns = self._require_namespace(store, row["namespace"])
@@ -964,24 +1106,40 @@ class Engine:
                         raise Forbidden("仅所有者可撤销该配置的协作者令牌")
                 elif row["account_id"] != actor.account_id:
                     raise Forbidden("不能撤销他人的账号令牌")
+            if idem_key and self._replay(store, actor, idem_key, request_hash):
+                return
+            if row["namespace"] is None and row["revoked_at"] is None:
+                account = store.get_account(row["account_id"])
+                if account["is_admin"] and account["status"] == "active":
+                    other = store.conn.execute(
+                        "SELECT 1 FROM tokens t JOIN accounts a ON a.id=t.account_id "
+                        "WHERE a.is_admin=1 AND a.status='active' AND t.namespace IS NULL "
+                        "AND t.revoked_at IS NULL AND t.id<>? LIMIT 1", (token_id,)).fetchone()
+                    if not other:
+                        raise StateConflict("不能撤销最后一个可用管理员令牌")
             if idem_key:
-                if self._replay(store, actor, idem_key, request_hash):
-                    return
-                self._record_completed(store, actor, "revoke", namespace, idem_key,
+                self._record_completed(store, actor, "revoke", namespace or token_id, idem_key,
                                         request_hash, {"revoked": token_id})
             store.revoke_token(token_id, reason)
             store.audit(actor.account_id, actor.token_id, row["namespace"],
                         "token.revoke", {"token": token_id, "reason": reason})
         self._locked_write(actor, fn)
 
-    def set_account_status(self, admin, account_id, status):
+    def set_account_status(self, admin, account_id, status, *, idem_key=None, request_hash=None):
         self.require_admin(admin)
 
         def fn(store):
+            if idem_key and self._replay(store, admin, idem_key, request_hash):
+                return
+            if status not in ("active", "frozen"):
+                raise ValidationFailed("账号状态无效")
             if admin.account_id == account_id:
                 raise StateConflict("不能冻结当前管理员账号")
             if store.get_account(account_id) is None:
                 raise NotFound("账号不存在: " + account_id)
+            if idem_key:
+                self._record_completed(store, admin, "account." + status, account_id, idem_key, request_hash,
+                                       {"account": account_id, "status": status})
             store.set_account_status(account_id, status)
             if status == "frozen":
                 store.revoke_tokens_for(account_id=account_id, reason="account frozen")
@@ -989,7 +1147,7 @@ class Engine:
                         "account." + status, {"account": account_id})
         self._locked_write(admin, fn)
 
-    def withdraw_version(self, admin, pid, version):
+    def withdraw_version(self, admin, pid, version, *, idem_key=None, request_hash=None):
         """Permanently suppress a single active or archived version."""
         self.require_admin(admin)
         _map_validation_error(contract.ident, pid)
@@ -1027,12 +1185,12 @@ class Engine:
 
             return Withdraw()
 
-        return self._run(admin, "withdraw_version", pid, None, None, prepare)
+        return self._run(admin, "withdraw_version", pid, idem_key, request_hash, prepare)
 
     def takedown(self, admin, ns_id, hard=False, idem_key=None, request_hash=None):
         self.require_admin(admin)
         if hard:
-            return self.delete(admin, ns_id, confirm=True,
+            return self.delete(admin, ns_id, confirm=True, takedown=True,
                                idem_key=idem_key, request_hash=request_hash)
         return self._lifecycle(admin, ns_id, "deprecated", "takedown", idem_key, request_hash)
 
@@ -1117,6 +1275,63 @@ class Engine:
             raise ValidationFailed("核心包不是合法的 ZIP") from exc
 
     # -- read models ------------------------------------------------------------
+    def identity(self, actor, *, admin_api=False):
+        with self.session() as (_, store):
+            owned, maintained = [], []
+            for ns in store.list_namespaces(include_deleted=False):
+                if actor.can_administer(ns):
+                    owned.append(ns["id"])
+                elif actor.can_write(store, ns):
+                    maintained.append(ns["id"])
+            capabilities = ["account-access"]
+            if admin_api:
+                capabilities.append("admin-api")
+            return {"siteId": self.volume.format_info()["siteId"],
+                    "account": actor.account_id, "admin": actor.is_admin, "namespace": actor.namespace,
+                    "owned": owned, "maintained": maintained, "capabilities": capabilities}
+
+    def access(self, actor, namespace):
+        with self.session() as (_, store):
+            ns = self._require_namespace(store, namespace)
+            if not actor.can_administer(ns):
+                raise Forbidden("仅拥有者可查看授权")
+            if ns["status"] == "deleted":
+                raise Gone("配置已删除")
+            return {"profile": namespace, "maintainers": store.list_access(namespace),
+                    "legacy": store.legacy_accounts(namespace)}
+
+    def accounts(self, actor):
+        self.require_admin(actor)
+        with self.session() as (conn, _):
+            return [dict(row) for row in conn.execute(
+                "SELECT id, label, is_admin, status, created_at FROM accounts ORDER BY created_at")]
+
+    def tokens(self, actor, account=None):
+        if not actor.is_admin:
+            if account is not None and account != actor.account_id:
+                raise Forbidden("只能查询自己的令牌")
+            account = actor.account_id
+        with self.session() as (_, store):
+            rows = store.list_tokens(account_id=account)
+            if actor.namespace is not None:
+                rows = [row for row in rows if row["id"] == actor.token_id]
+            return [{"id": r["id"], "account": r["account_id"], "namespace": r["namespace"],
+                     "label": r["label"], "createdAt": r["created_at"],
+                     "lastUsedAt": r["last_used_at"],
+                     "status": "revoked" if r["revoked_at"] else "active"} for r in rows]
+
+    def admin_request(self, actor, key):
+        self.require_admin(actor)
+        with self.session() as (_, store):
+            op = store.find_idempotent(actor.account_id, key)
+            if not op:
+                raise NotFound("管理操作不存在或已过期")
+            if op["action"] not in ("account.invite", "account.frozen", "account.active", "account.role",
+                                   "issue", "revoke", "core_upgrade", "takedown", "takedown_hard", "withdraw_version"):
+                raise NotFound("管理操作不存在或已过期")
+            return {"operation": op["id"], "status": op["status"], "generation": op["target_generation"],
+                    "result": json.loads(op["response"]) if op["status"] == "done" else None}
+
     def pending_operations(self):
         with self.session() as (_, store):
             return [dict(r) for r in store.list_pending_operations()]
@@ -1126,8 +1341,8 @@ class Engine:
             op = store.get_operation(op_id)
             if op is None:
                 raise NotFound("操作不存在: " + op_id)
-            if actor.namespace and (actor.namespace != op["target"] or op["action"] not in ("publish_version", "update_metadata")):
-                raise Forbidden("令牌范围不匹配")
+            if not actor.is_admin:
+                self._check_operation_access(store, actor, op)
             if not actor.is_admin and op["account_id"] != actor.account_id:
                 raise Forbidden("只能查看自己的操作")
             return {k: (json.loads(op[k]) if k == "response" and op[k] else op[k])
@@ -1136,7 +1351,7 @@ class Engine:
     def profile_status(self, actor, ns_id):
         with self.session() as (_, store):
             ns = self._require_namespace(store, ns_id)
-            if not actor.can_write(ns):
+            if not actor.is_admin and not actor.can_write(store, ns):
                 raise Forbidden("没有该配置的读权限")
             blocked = store.get_site_state("withdrawn") or {}
             withdrawn = [v["version"] for v in store.list_versions(ns_id)
@@ -1153,7 +1368,7 @@ class Engine:
             current = self.volume.read_current()
             manifest = self.volume.read_manifest(current) if current else None
             namespaces = store.list_namespaces(include_deleted=True)
-            return {"format": 1, "current": current,
+            return {"format": 1, "siteId": self.volume.format_info()["siteId"], "current": current,
                     "coreVersions": [v["version"] for v in store.list_core_versions()],
                     "profiles": {n["id"]: n["status"] for n in namespaces},
                     "pendingOperations": len(store.list_pending_operations()),
