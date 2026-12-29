@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<base href="/">
+<title>api-contract-kit Skill · 接口需求与契约审查</title>
+<script type="module" src="./src/app.ts"></script>
+</head>
+<body>
+<header>
+  <a class="brand" id="home-link" href="./">api-contract-kit <span>Skill</span></a>
+  <a href="profiles/" id="profiles-link" aria-label="Profiles 扩展">Profiles</a>
+</header>
+<main>
+  <section id="home" hidden>
+    <nav class="tabs" aria-label="Skill">
+      <a href="./" aria-current="page">特性</a>
+      <a href="core/">使用指南</a>
+      <a href="core/?view=files">文件</a>
+    </nav>
+    <div class="hero">
+      <div>
+        <p class="eyebrow">Agent Skill · <span id="version"></span></p>
+        <h1>接口需求与契约审查</h1>
+        <p class="lead">让 Agent 从页面和 Mock 整理接口需求，按服务端代码编写中文契约。联调时，逐条核对字段、权限和异常处理。</p>
+        <div class="actions">
+          <button class="primary copy" data-copy="first-prompt">复制安装提示词</button>
+          <a href="#start" data-icon="down">查看提示词</a>
+        </div>
+      </div>
+      <aside aria-label="接口核对示例">
+        <div class="sheet-head"><span>需求 R-01</span><code>GET /orders</code></div>
+        <dl>
+          <dt>需求</dt><dd>订单列表按支付状态筛选。</dd>
+          <dt>接口行为</dt><dd>省略 <code>status</code> 时返回全部订单。</dd>
+          <dt>待确认</dt><dd>传入空字符串时，返回全部订单还是报错？</dd>
+        </dl>
+      </aside>
+    </div>
+    <section class="guide" id="tasks">
+      <h2>常用任务</h2>
+      <div class="steps">
+        <div>
+          <h3>整理前端需求</h3>
+          <p>按用户操作列出数据、权限和异常场景。标明哪些行为来自 Mock，哪些还要和服务端确认。</p>
+        </div>
+        <div>
+          <h3>编写接口文档</h3>
+          <p>对照路由、协议和处理逻辑，写清字段含义、鉴权、错误码和重试条件，附上代码位置。</p>
+        </div>
+        <div>
+          <h3>核对调用代码</h3>
+          <p>检查请求参数、响应映射和错误恢复。接口改版时，列出受影响的调用方和回归用例。</p>
+        </div>
+      </div>
+      <a href="core/?doc=docs/prompts.md" data-icon="right">查看任务示例</a>
+    </section>
+    <section class="guide" id="growth">
+      <h2>Skill 如何成长</h2>
+      <p>前端和服务端分别维护自己的 Profile，也可以在同一次审查中使用对方的规则。比如核对订单取消时，前端负责说明用户能看到什么，订单和库存服务分别说明取消与释放库存的条件。</p>
+      <p>当前项目可以选一个主 Profile，再按需选多个协作 Profile。两者都可省略。即使前端还没有自己的 Profile，也可以参考订单和库存服务的规则。</p>
+      <div class="actions">
+        <a href="profiles/" data-icon="right">浏览 Profiles</a>
+        <a href="core/?doc=references/builder.md" data-icon="right">为项目创建 Profile</a>
+      </div>
+    </section>
+    <section class="guide" id="start">
+      <h2>第一次使用</h2>
+      <p>将这段提示词发给 Agent，先检查安装状态，再选择要处理的模块。</p>
+      <div class="onboarding">
+        <p id="first-prompt" class="prompt">请检查当前环境是否已安装 api-contract-kit。已有安装先核对版本和完整性，保留本地修改。
+
+如果尚未安装，请先确认我是否信任 <span id="registry-link">当前站点的 registry.json</span> 并允许联网。获准后读取清单，告诉我版本、下载地址和拟安装位置。等我确认下载和安装后再下载，用独立可信渠道提供的 SHA-256 核验 ZIP。缺少摘要或校验失败时停止。验证通过后再安装。如果宿主不支持 Skill，请说明如何直接读取 SKILL.md。
+
+接下来请问我想处理哪个模块、有哪些材料。先做只读检查，列出能确认的接口和待补充的材料。主 Profile 和协作 Profile 都可选。需要安装配置、改项目绑定或启用自动检查时，分别征得我的同意。</p>
+        <button class="copy primary">复制提示词</button>
+      </div>
+      <details id="release" hidden>
+        <summary>手动下载与校验</summary>
+        <a id="download" data-icon="download">下载 api-contract-kit</a>
+        <div class="checksum">
+          <span>SHA-256</span>
+          <code id="sha256"></code>
+          <button class="copy" aria-label="复制 SHA-256" aria-live="polite">复制摘要</button>
+        </div>
+        <p>安装前请用可信渠道提供的摘要核对文件。<a href="core/?doc=docs/installation.md">查看安装说明</a></p>
+      </details>
+    </section>
+  </section>
+  <section id="directory" hidden>
+    <h1>Profiles</h1>
+    <p>选择当前项目和协作方的接口规则，按调用关系核对契约。两类 Profile 都可选。</p>
+    <div id="filters" hidden>
+      <input id="search" type="search" aria-label="搜索 Profile 名称、拥有者、维护者、标签或正文" placeholder="搜索 Profile 或正文">
+      <button id="filter-toggle" aria-controls="filter-options" aria-expanded="false">筛选</button>
+      <div id="filter-options">
+        <div id="status" role="group" aria-label="维护状态">
+          <button data-status="">全部</button>
+          <button data-status="active">正常发布</button>
+          <button data-status="deprecated">已停更</button>
+        </div>
+      </div>
+    </div>
+    <div class="result-summary">
+      <p id="state" role="status"></p>
+      <button id="reset" hidden>清空筛选</button>
+    </div>
+    <div id="results"><!--directory--></div>
+  </section>
+  <article id="detail" hidden><!--detail--></article>
+  <p id="error" role="alert"></p>
+</main>
+</body>
+</html>

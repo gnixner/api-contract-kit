@@ -1,0 +1,11 @@
+dist/
+site/node_modules/
+.DS_Store
+__pycache__/
+*.pyc
+skills/api-contract-docs/.manager/
+skills/api-contract-kit/.manager/
+site/dist/
+.venv/
+.env
+.env.*

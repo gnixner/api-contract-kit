@@ -1,0 +1,5 @@
+**
+!server/Dockerfile
+!server/registryd/
+!server/registryd/*.py
+!server/admin.py
