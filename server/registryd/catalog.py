@@ -92,7 +92,7 @@ def document(volume, registry, path):
 def build(volume, store, registry, generation, intent, action):
     core = registry["core"]
     core_docs = documents(volume, core["versions"][core["latest"]], True)
-    catalog = {"schemaVersion": 1, "generation": generation,
+    catalog = {"schemaVersion": 1, "generation": generation, "siteId": registry["siteId"],
                "core": {"version": core["latest"], "docs": core_docs}, "profiles": [],
                "deleted": [n["id"] for n in store.list_namespaces() if n["status"] == "deleted"],
                "replacements": registry.get("replacements", {})}
@@ -100,7 +100,7 @@ def build(volume, store, registry, generation, intent, action):
     if action == "withdraw_version":
         withdrawn.add(intent["url"])
     catalog["withdrawn"] = sorted(withdrawn)
-    if action == "delete":
+    if action in ("delete", "takedown_hard"):
         catalog["deleted"].append(intent["id"])
     for pid, group in registry["profiles"].items():
         row = store.get_namespace(pid)

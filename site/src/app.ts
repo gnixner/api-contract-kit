@@ -2,7 +2,7 @@ import "./style.css";
 import {picker} from "./version-picker";
 import {
     ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Check, ChevronRight, CodeXml, Copy, Download,
-    Eye, ListTree, SlidersHorizontal, decorateControls, decorateFile, decorateFolder, icon
+    Eye, ListTree, decorateFile, decorateFolder, icon
 } from "./icons";
 
 interface Release {
@@ -132,8 +132,8 @@ function renderDirectory(catalog: Catalog, skill: Package) {
         value => selectFilter("tag", value));
     const compatible = picker("compatible", "Skill 版本", ["", ...versions],
         value => value ? "Skill v" + value : "Skill 版本", value => selectFilter("compatible", value));
+    panel.querySelectorAll(".initial-picker").forEach(element => element.remove());
     panel.prepend(tag.element, compatible.element);
-    toggle.prepend(icon(SlidersHorizontal));
     search.value = filters.get("q") || "";
     if (!status.some(button => button.dataset.status === filters.get("status"))) filters.delete("status");
     if (!tags.includes(filters.get("tag") || "")) filters.delete("tag");
@@ -154,8 +154,11 @@ function renderDirectory(catalog: Catalog, skill: Package) {
         update();
     }
 
-    function update() {
-        history.replaceState(null, "", withFilters(location.pathname));
+    const initialCards = new Map([...list.querySelectorAll<HTMLElement>("article[data-id]")]
+        .map(card => [card.dataset.id!, card]));
+
+    function update(initial = false) {
+        history.replaceState(initial ? history.state : null, "", withFilters(location.pathname));
         const query = normalize(search.value.trim());
         const selectedTag = filters.get("tag");
         const selectedStatus = filters.get("status");
@@ -165,7 +168,7 @@ function renderDirectory(catalog: Catalog, skill: Package) {
         }
         const count = filters.size - Number(filters.has("q"));
         toggle.lastChild!.textContent = count ? "筛选 (" + count + ")" : "筛选";
-        const cards = document.createDocumentFragment();
+        const cards: HTMLElement[] = [];
         for (const {item, summary, versions, keywords, docs} of indexed) {
             if ((selectedTag && !item.tags.includes(selectedTag)) ||
                 (selectedStatus && item.status !== selectedStatus)) continue;
@@ -176,15 +179,24 @@ function renderDirectory(catalog: Catalog, skill: Package) {
                 ?? docs.find(doc => doc.normalized.includes(query));
             if (!metadataMatch && !match) continue;
             const release = item.versions[version];
-            const card = add(cards, "article");
-            const header = add(card, "div");
+            const card = initialCards.get(item.id) ?? document.createElement("article");
+            card.dataset.id = item.id;
+            const header = card.querySelector<HTMLElement>(".card-heading") ?? add(card, "div");
             header.className = "card-heading";
             const url = new URL(profilePath(item.id), document.baseURI);
             if (version !== item.latest) url.searchParams.set("version", version);
-            const link = add(header, "a", version === item.latest ? item.name : release.name || item.name, url.href);
-            link.append(icon(ArrowRight));
-            const state = add(header, "span", item.status === "deprecated" ? "已停更 · 仍可安装" : "正常发布");
+            const link = header.querySelector("a") ?? add(header, "a");
+            link.href = url.href;
+            const title = version === item.latest ? item.name : release.name || item.name;
+            if (link.firstChild) link.firstChild.textContent = title;
+            else link.append(title, icon(ArrowRight));
+            link.addEventListener("click", () => {
+                history.replaceState({card: item.id, top: card.getBoundingClientRect().top, scroll: window.scrollY}, "");
+            });
+            const state = header.querySelector("span") ?? add(header, "span");
+            state.textContent = item.status === "deprecated" ? "已停更 · 仍可安装" : "正常发布";
             state.className = "badge " + item.status;
+            card.querySelector(".card-foot")?.remove();
             add(card, "p", "拥有者 " + ownerName(item)).className = "meta";
             const excerpt = version === item.latest
                 ? (match ? matchExcerpt(match.text, query) : summary)
@@ -210,8 +222,13 @@ function renderDirectory(catalog: Catalog, skill: Package) {
             add(foot, "code", "Profile v" + version);
             const range = release.compatibleCore?.match(/^>=([0-9.]+) <([0-9.]+)$/);
             if (range) add(foot, "span", "Skill " + range[1] + " 起，低于 " + range[2]);
+            cards.push(card);
         }
-        list.replaceChildren(cards);
+        if (cards.length !== list.children.length || cards.some((card, i) => card !== list.children[i])) {
+            list.replaceChildren(...cards);
+        }
+        initialCards.clear();
+        delete list.dataset.filtered;
         byId("state").textContent = list.children.length ? list.children.length + " 个 Profile" :
             indexed.length ? "没有符合当前条件的 Profile" : "暂无公开 Profile";
         reset.hidden = !filters.size;
@@ -230,8 +247,33 @@ function renderDirectory(catalog: Catalog, skill: Package) {
         update();
         search.focus();
     };
-    byId("filters").hidden = !indexed.length;
-    update();
+    const controls = byId("filters");
+    controls.hidden = !indexed.length;
+    controls.inert = false;
+    update(true);
+    const position = history.state;
+    if (position?.card) {
+        const card = [...list.children].find(node => (node as HTMLElement).dataset.id === position.card);
+        if (card) window.scrollBy(0, card.getBoundingClientRect().top - position.top);
+        else window.scrollTo(0, position.scroll);
+    }
+}
+
+async function loadDirectory(skill: Package) {
+    const retry = byId("retry");
+    const all = byId("all-profiles");
+    retry.hidden = true;
+    all.hidden = !filters.size;
+    try {
+        const catalog = await getJson<Catalog>("catalog.json");
+        renderDirectory(catalog, skill);
+        all.hidden = true;
+    } catch {
+        byId("state").textContent = filters.size ? "筛选未完成" : "暂时无法搜索，仍可浏览列表";
+        retry.hidden = false;
+        all.hidden = !filters.size;
+        retry.onclick = () => void loadDirectory(skill);
+    }
 }
 
 function packageUrl(version: string, files: boolean, name?: string) {
@@ -381,8 +423,14 @@ function setupReader(pkg: Package, profile?: Profile) {
             currentPage.querySelector<HTMLElement>(".source")!.hidden = !showSource;
         }
     }
-    preview.onclick = () => setMode(false);
-    raw.onclick = () => setMode(true);
+    preview.onclick = () => {
+        currentPage?.classList.add("switched");
+        setMode(false);
+    };
+    raw.onclick = () => {
+        currentPage?.classList.add("switched");
+        setMode(true);
+    };
 
     async function buildPage(text: string, name: string, version: string, browsing: boolean, files: string[]) {
         const page = document.createElement("div");
@@ -534,6 +582,7 @@ function setupReader(pkg: Package, profile?: Profile) {
                 pages.set(pageKey, page);
             }
             const previous = detail.hidden ? undefined : currentPage;
+            if (previous && page !== previous) page.classList.add("switched");
             if (previous) previous.dataset.scroll = String(window.scrollY);
             changeAddress(url, push);
             showReader(version, browsing, name, files, page);
@@ -555,13 +604,19 @@ function setupReader(pkg: Package, profile?: Profile) {
             }
         } catch {
             if (ticket !== request) return;
-            error.textContent = "文件读取失败，请重试";
+            if (!currentPage && initial) {
+                initial.classList.add("show-source");
+                error.textContent = "预览加载失败，已显示原文";
+            } else {
+                error.textContent = "文件读取失败，请重试";
+            }
         }
     }
     document.addEventListener("click", event => {
         if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey ||
             event.shiftKey || event.altKey || !(event.target instanceof Element)) return;
         const link = event.target.closest("a");
+        if (link?.closest(".initial-reader")) return;
         if (!link || link.target || link.hasAttribute("download")) return;
         const url = new URL(link.href);
         const path = url.pathname.slice(new URL(document.baseURI).pathname.length).replace(/\/$/, "");
@@ -589,21 +644,14 @@ async function load() {
         if (!metadata) return;
         const skill: Package = JSON.parse(metadata);
         if (core) {
-            const version = skill.latest;
-            byId("version").textContent = "v" + version;
-            const download = byId<HTMLAnchorElement>("download");
-            download.href = skill.versions[version].url;
-            download.firstChild!.textContent = "下载 api-contract-kit " + version;
-            byId("sha256").textContent = skill.versions[version].sha256;
-            byId("release").hidden = false;
             if (isHome && location.hash === "#start") byId("start").scrollIntoView();
             setupReader(skill);
             return;
         }
         if (isDirectory) {
-            const catalog = await getJson<Catalog>("catalog.json");
+            history.scrollRestoration = "manual";
             document.title = "Profiles · api-contract-kit Skill";
-            renderDirectory(catalog, skill);
+            await loadDirectory(skill);
             return;
         }
         setupReader(skill, skill as Profile);
@@ -637,5 +685,4 @@ document.addEventListener("click", async event => {
         button.style.minWidth = "";
     }, 2000));
 });
-decorateControls();
 load();

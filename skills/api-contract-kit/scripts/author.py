@@ -1,4 +1,4 @@
-"""Explicit Profile author operations. No configuration or credentials are saved."""
+"""Explicit Profile author operations and opt-in account credentials."""
 import argparse
 import getpass
 import json
@@ -6,12 +6,14 @@ import os
 from pathlib import Path
 import re
 import sys
+import warnings
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 from zipfile import BadZipFile
 
 sys.dont_write_bytecode = True
+import ack_credentials as credentials
 import manage as m
 import profile_tool
 from ack_contract import check_metadata
@@ -27,7 +29,9 @@ def registry_address(args):
     return url
 
 
-def token():
+def token(args):
+    if args.site:
+        return args.site_token
     value = os.environ.get("API_CONTRACT_KIT_TOKEN")
     if not value and sys.stdin.isatty() and sys.stderr.isatty():
         value = getpass.getpass("作者令牌：")
@@ -35,8 +39,8 @@ def token():
     return value
 
 
-def request(url, method, key=None, body=None, content_type="application/json"):
-    headers = {"Authorization": "Bearer " + token(), "Cache-Control": "no-store"}
+def request(args, url, method, key=None, body=None, content_type="application/json"):
+    headers = {"Authorization": "Bearer " + token(args), "Cache-Control": "no-store"}
     if key is not None:
         m.need(re.fullmatch(r"[!-~]{1,128}", key), "幂等键须为 1 至 128 个可见 ASCII 字符")
         headers["Idempotency-Key"] = key
@@ -93,7 +97,7 @@ def package_operation(args, registry, api):
         method, path = "POST", "profiles"
     current = m.registry(api + "registry")
     m.need(m.compatible(info["compatibleCore"], current["core"]["latest"]), "与服务端最新核心不兼容")
-    result = request(api + path, method, args.key, blob, "application/zip")
+    result = request(args, api + path, method, args.key, blob, "application/zip")
     report = {**info, "operation": result.get("operation"), "generation": result.get("generation"),
               "unchanged": result.get("unchanged", False)}
     try:
@@ -116,28 +120,58 @@ def run(args):
     command = args.command
     if command == "prepare":
         return inspect_zip(args.zip)[1]
-    registry = registry_address(args)
+    if command == "switch-site":
+        m.need(sys.stdin.isatty() and sys.stderr.isatty(), "切换地址须在私有交互终端执行")
+        registry, _, identity = credentials.load_site(args.site, args.credentials_dir, new_registry=args.registry)
+        return {"site": args.site, "registry": registry, "siteId": identity["siteId"],
+                "account": identity["account"]}
+    if command == "configure-site":
+        m.need(sys.stdin.isatty() and sys.stderr.isatty(), "配置凭据须在私有交互终端执行")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                value = getpass.getpass("账号令牌：")
+            except (getpass.GetPassWarning, OSError, EOFError):
+                raise ValueError("无法安全读取账号令牌") from None
+        return credentials.configure(args.site, args.registry, args.account, value,
+                                     directory=args.credentials_dir, replace=args.replace)
+    if args.site:
+        registry, args.site_token, identity = credentials.load_site(args.site, args.credentials_dir)
+        if command == "me":
+            return identity
+    else:
+        registry = registry_address(args)
     api = registry.rsplit("/", 1)[0] + "/api/v1/"
+    if command == "me":
+        return request(args, api + "me", "GET")
     if command in ("publish", "publish-version", "verify"):
         return package_operation(args, registry, api)
     if command == "operation":
-        return request(api + "operations/" + identifier(args.operation), "GET")
+        return request(args, api + "operations/" + identifier(args.operation), "GET")
     pid = m.member({"id": args.id})["id"]
     url = api + "profiles/" + pid
+    if command == "access":
+        return request(args, url + "/access", "GET")
+    if command in ("grant-access", "revoke-access"):
+        path = url + "/access/" + identifier(args.account)
+        if command == "revoke-access":
+            return request(args, path, "DELETE", args.key)
+        body = {"convertLegacy": True} if args.convert_legacy else {}
+        return request(args, path, "PUT", args.key, json.dumps(body).encode())
     if command == "status":
-        return request(url + "/status", "GET")
+        return request(args, url + "/status", "GET")
     if command == "delete":
         m.need(args.confirm == pid, "删除不可恢复，--confirm 须与目标 ID 完全一致")
-        return request(url + "?confirm=true", "DELETE", args.key)
+        return request(args, url + "?confirm=true", "DELETE", args.key)
     if command in ("activate", "deprecate"):
-        return request(url + "/" + command, "POST", args.key)
+        return request(args, url + "/" + command, "POST", args.key)
     if command == "revoke":
-        return request(url + "/collaborators/" + identifier(args.token_id), "DELETE", args.key)
+        return request(args, url + "/collaborators/" + identifier(args.token_id), "DELETE", args.key)
     if command == "grant":
         m.need(sys.stdin.isatty() and sys.stderr.isatty(), "签发令牌须由用户在私有交互终端执行")
         path = url + "/collaborators/" + identifier(args.account)
         body = json.dumps({"label": args.label}, ensure_ascii=False).encode()
-        result = request(path, "PUT", args.key, body)
+        result = request(args, path, "PUT", args.key, body)
         value = result["token"]
         m.need(re.fullmatch(r"ack_[A-Za-z0-9_-]{64}", value), "签发结果异常，请核对并撤销")
         print("协作者令牌仅显示一次，请私下交付：" + value, file=sys.stderr)
@@ -147,21 +181,35 @@ def run(args):
     changes = {key: value for key, value in fields.items() if value is not None}
     m.need(changes, "请指定要修改的展示字段")
     check_metadata(changes)
-    return request(url + "/metadata", "PATCH", args.key, json.dumps(changes, ensure_ascii=False).encode())
+    return request(args, url + "/metadata", "PATCH", args.key, json.dumps(changes, ensure_ascii=False).encode())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
+    setup = commands.add_parser("configure-site", allow_abbrev=False)
+    setup.add_argument("site")
+    setup.add_argument("--registry", required=True)
+    setup.add_argument("--account", required=True)
+    setup.add_argument("--credentials-dir", type=Path)
+    setup.add_argument("--replace", action="store_true")
+    switch = commands.add_parser("switch-site", allow_abbrev=False)
+    switch.add_argument("site")
+    switch.add_argument("--registry", required=True)
+    switch.add_argument("--credentials-dir", type=Path)
     for action in ("prepare", "publish", "publish-version", "verify", "status", "operation",
+                   "me", "access", "grant-access", "revoke-access",
                    "metadata", "grant", "revoke", "deprecate", "activate", "delete"):
         p = commands.add_parser(action, allow_abbrev=False)
         if action != "prepare":
-            p.add_argument("--registry", required=True)
+            source = p.add_mutually_exclusive_group(required=True)
+            source.add_argument("--registry")
+            source.add_argument("--site")
+            p.add_argument("--credentials-dir", type=Path)
             p.add_argument("--allow-http", action="store_true")
-        if action not in ("prepare", "verify", "status", "operation"):
+        if action not in ("prepare", "verify", "status", "operation", "access", "me"):
             p.add_argument("--key", required=True)
-        if action not in ("prepare", "publish", "verify", "operation"):
+        if action not in ("prepare", "publish", "verify", "operation", "me"):
             p.add_argument("id")
         if action in ("prepare", "publish", "publish-version", "verify"):
             p.add_argument("zip", type=Path)
@@ -176,6 +224,10 @@ def main():
             p.add_argument("--description")
             p.add_argument("--tags", nargs="*")
             p.add_argument("--maintainers", nargs="*")
+        if action in ("grant-access", "revoke-access"):
+            p.add_argument("account")
+        if action == "grant-access":
+            p.add_argument("--convert-legacy", action="store_true")
         if action == "grant":
             p.add_argument("account")
             p.add_argument("--label", default="")
@@ -184,6 +236,11 @@ def main():
         if action == "delete":
             p.add_argument("--confirm", required=True)
     args = parser.parse_args()
+    if args.command not in ("configure-site", "switch-site", "prepare"):
+        if args.site and args.allow_http:
+            parser.error("站点凭据仅限 HTTPS")
+        if args.credentials_dir is not None and not args.site:
+            parser.error("--credentials-dir 须配合 --site")
     try:
         result = run(args)
         print(json.dumps(result, ensure_ascii=False, indent=2))

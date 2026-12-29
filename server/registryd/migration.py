@@ -11,7 +11,7 @@ def validated_site(engine, record, archive, owners):
         _, files = contract.verify_record(record, archive)
         registry = json.loads(files.pop("registry.json"))
         files.pop("SHA256SUMS")
-        contract.check_metadata(registry, "registry")
+        contract.check_registry_metadata(registry)
         profiles = registry["profiles"]
         archived = registry.get("archivedProfiles", {})
         if not isinstance(owners, dict) or owners.keys() != profiles.keys():

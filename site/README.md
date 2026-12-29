@@ -6,7 +6,11 @@
 
 站点以 api-contract-kit Skill 为主体。首页用订单取消说明前端、订单服务和库存服务如何共享规则。详情页提示词引导 Agent 根据任务选择主 Profile 和协作 Profile。品牌链接返回 Skill 首页，顶部的 + Profiles 打开扩展目录。
 
-服务端直接输出目录、配置入口和指南原文。浏览器启用 JavaScript 后提供搜索、格式化、源码切换和复制功能。
+## 页面加载
+
+首屏使用服务端已有的页面数据。首页直接显示版本和下载信息。Profile 索引从第一帧预留筛选区和结果计数，普通访问先显示卡片概要，再在原卡片内补齐拥有者、特性和标签。带筛选条件的地址只展示匹配结果。目录数据读取失败时可重试或查看全部概要。
+
+Profile 详情、Skill 指南和文件页共用阅读器。首屏复用回应中的文件列表和正文，提前准备当前文件需要的模块。Markdown 正常加载时直接显示预览，脚本显示源码。切换时保留已读内容直到新页面就绪。入口脚本或格式化模块不可用时保留原文阅读入口。无脚本模式可直接阅读目录和原文。
 
 首页的下载链接和可复制的 SHA-256 来自 registry.json 中同一版本的记录。安装前请用可信渠道提供的摘要核对下载文件。
 
@@ -34,7 +38,7 @@ Skill 的指南和文件页把版本选择与 ZIP 下载放在页签旁，窄屏
 
 英文和数字使用 Geist，代码使用 Geist Mono，中文使用系统字体。字体随站点构建，许可证随正式构建输出到 dist/geist-license.txt。
 
-复制成功后按钮显示勾选图标和“已复制”，两秒后恢复。切换文件或预览模式时，阅读区内容短暂淡入。系统开启减少动态效果后，页面停用过渡和动画。
+复制成功后按钮显示勾选图标和“已复制”，两秒后恢复。首次加载不使用标题位移或正文淡入。主动切换文件或预览模式时保留轻量反馈。系统开启减少动态效果后，页面停用过渡和动画。
 
 ## 前端开发
 
@@ -45,7 +49,7 @@ pnpm --dir site install --frozen-lockfile --ignore-scripts
 pnpm --dir site build
 ```
 
-构建包含 TypeScript 检查和 Vite 打包。模板位于 index.html，交互入口为 src/app.ts，图标使用 src/icons.ts 中的 Lucide 图标，样式位于 src/style.css。src/markdown.ts 和 src/highlight.ts 按需加载。markdown-it 禁用原始 HTML，图片只展示替代文本，链接仅允许指向包内文档。正式构建将第三方库许可复制到 dist/third-party-licenses.txt。
+构建包含 TypeScript 检查和 Vite 打包。模板位于 index.html，交互入口为 src/app.ts，样式位于 src/style.css。build-icons.mjs 从 Lucide 生成首屏图标，写入 dist/initial-icons.json。只读服务将图标嵌入 HTML，浏览器无需单独请求图标。交互和文件树使用 src/icons.ts。src/markdown.ts 和 src/highlight.ts 按需加载。markdown-it 禁用原始 HTML，图片只展示替代文本，链接仅允许指向包内文档。正式构建将第三方库许可复制到 dist/third-party-licenses.txt。
 
 使用 pnpm --dir site watch 监听文件变更。静态文件和无脚本页面由站点提供。先按[服务说明](../server/README.md)启动注册表，再运行以下命令。
 
@@ -53,6 +57,6 @@ pnpm --dir site build
 python3 -B site/serve.py --upstream http://127.0.0.1:8080/ --port 8081
 ~~~
 
-浏览器访问 http://127.0.0.1:8081/ 。上游为可信服务根地址，可带前缀。站点只转发公开读取请求，不透传用户令牌或 Cookie。带哈希的静态资源使用长期缓存，JS 和 CSS 支持 gzip。页面、动态数据和错误响应使用 no-store。发布时使用服务的 registry.json 地址。线上可由反代统一入口，写入和账号接口直达服务，HTML 与静态资源走站点。使用相同的对外前缀，禁止缓存清单、预览及 ZIP。
+浏览器访问 http://127.0.0.1:8081/ 。上游为可信服务根地址，可带前缀。站点只转发公开读取请求，不透传用户令牌或 Cookie。只读入口及管理接口的独立路由见[部署说明](../docs/delivery/deployment.md)。带哈希的静态资源使用长期缓存，JS 和 CSS 支持 gzip。页面、动态数据和错误响应使用 no-store。同一注册表的多入口应返回相同的 siteId。发布时使用服务的可信 HTTPS registry.json 地址。线上可由反代统一入口，写入和账号接口直达服务，HTML 与静态资源走站点。使用相同的对外前缀，禁止缓存清单、预览及 ZIP。
 
 本机也可用 python3 -B scripts/serve.py --volume "$VOLUME" --port 8081 以单进程组合运行。两种方式都不要求站点读取卷。独立检查执行 python3 -B scripts/acceptance.py --module site。构建站点镜像使用 docker build -t api-contract-kit-site:local site。启动时提供 --upstream，镜像无需挂载数据卷。

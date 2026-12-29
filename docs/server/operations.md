@@ -9,7 +9,7 @@
 
 ```text
 <volume>/
-  VOLUME_FORMAT            格式版本（当前 1）
+  VOLUME_FORMAT            格式版本（当前 2）与永久 siteId
   registry.db              SQLite（WAL）：账号、令牌、命名空间、版本、操作、审计、站点状态
   .lock                    跨进程排他锁文件（flock）
   current                  对外生效代次指针，如 "000003"；唯一公开开关
@@ -69,21 +69,77 @@
 
 最终校验（第 6 步提交）之后的故障排序由同一把写锁确定：先持锁者先落定。
 
+## 只读检查与停写
+
+在服务器本地运行 `python3 -B server/admin.py --volume "$VOLUME" inspect`。新建空目录返回 next=init。已初始化的卷按需提供 --owners 和 --zip，核对预期作者映射及核心版本。报告包含卷格式、站点 ID 和升级状态。inspect 不打开引擎，不迁移数据库、不触发恢复、不写卷。它在共享锁下读取临时数据库副本，包括 WAL。没有锁文件的新恢复卷须离线检查。status 会打开引擎，可能触发恢复和迁移。
+
+| next | 处理 |
+| --- | --- |
+| init | 仅对确认的全新空目录初始化 |
+| check-admin | 检查管理员账号和可用令牌，禁止重复初始化 |
+| invite | 只补齐缺少的作者账号 |
+| import-site | 首次导入，先核对可信历史包及映射 |
+| core-upgrade | 核对独立摘要后升级核心 |
+| upgrade | 旧卷格式或旧数据库。停服后用对应旧版导出，核对摘要，再用新版恢复到空目录 |
+| recover | 检查待处理操作或未完成的卷格式升级，经授权后恢复，再次 inspect |
+| verify 或 ready | 核对代次与权限摘要，按当前停写状态继续验收 |
+
+停写由服务器本地管理员执行 pause-writes --token -。它与写操作共享文件锁，保存持久状态并记录审计。停写后拒绝发布、账号及令牌变更，不更新令牌最后使用时间。当前卷仍可读取、验证和导出。切流后只在确认唯一写入节点并获授权时执行 resume-writes --token -。开启旧镜像前须注意旧版不识别新停写标记。
+
 ## 备份、导出与恢复
 
 - 备份前提：停写或确认无 pending 操作（`export` 强制检查并持有写锁，pending 或权限变更进行中都会拒绝导出）；**导出前必须通过统一状态校验**，损坏的卷不允许导出。
 - `export --dest DIR`：SQLite online backup（非裸文件拷贝）+ packages/ + snapshots/ + current + VOLUME_FORMAT + `backup.json`（含**全卷逐文件 SHA-256 清单**及清单自身校验摘要 `self`，backup.json 的文件清单条目本身除外）。
 - `verify-export --dir DIR`：先验 `self`（重算 format/exportedAt/current 的摘要，检查元数据变化）；逐字节核对文件清单（缺失/多余/改动均失败）；然后在备份镜像上运行**同一统一状态校验**（指针、快照内部 registry↔包映射↔包实体、committed_generation、DB↔registry 深度一致性）；空卷（current=null 且无代次）明确允许。
-- `restore --dir DIR --dest NEWVOL`：先完整 verify，再恢复到**新空目录**；不得覆盖运行中的卷。
+- `restore --dir DIR --dest NEWVOL`：先完整 verify，在同一文件系统的临时目录恢复并复核，最后原子切换到新空目录。不得覆盖运行中的卷或将挂载点本身作为目标。已有账号的恢复卷默认停写。
 - 旧备份无法证明包含最新删除/撤销记录时，只允许离线检查，不得直接对外服务；恢复上线前必须补齐可信的最新删除、撤销与永久 ID 占用记录，无法取得就阻断上线。
 - SQLite online backup 本身不构成完整备份；完整备份必须含包库、快照、指针与删除记录。
+
+迁移时独立传递 export 输出的 manifestSha256。源机与目标机分别设置 VOLUME、BACKUP、TARGET、SHA。以下命令只用于已授权的迁移窗口，在仓库根执行。备份目录与目标卷不得位于源卷或 Web 根目录。旧版没有持久停写命令时，先停止源服务及所有本地写入，使用同版本导出工具。
+
+~~~sh
+python3 -B server/admin.py --volume "$VOLUME" pause-writes --token -
+python3 -B server/admin.py --volume "$VOLUME" inspect
+python3 -B server/admin.py --volume "$VOLUME" export --dest "$BACKUP"
+python3 -B server/admin.py --volume "$VOLUME" verify-export --dir "$BACKUP" --sha256 "$SHA"
+~~~
+
+在目标机从独立渠道取得 SHA，先验证，再恢复到尚未使用的目标目录。以将要运行服务的账号执行恢复。容器内操作时挂载目标父目录，不能将目标本身作为挂载点。切换前核对两次 inspect 的 siteId、volumeFormat、current、permissionsSha256、historySha256、版本、待处理数和停写状态。令牌最后使用时间不参与权限摘要。
+
+~~~sh
+python3 -B server/admin.py --volume "$TARGET" verify-export --dir "$BACKUP" --sha256 "$SHA"
+python3 -B server/admin.py --volume "$TARGET" restore --dir "$BACKUP" --dest "$TARGET" --sha256 "$SHA"
+python3 -B server/admin.py --volume "$TARGET" inspect
+~~~
+
+容器部署时先创建容器用户可写的独立父目录 TARGET_PARENT。将目标目录命名为 data，恢复后再按[部署说明](../delivery/deployment.md)连接到 Compose。以下命令在目标机使用已验证的镜像和只读导出目录。
+
+~~~sh
+docker run --rm --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,noexec,nosuid,nodev,size=32m \
+  -v "$BACKUP:/backup:ro" -v "$TARGET_PARENT:/target" --entrypoint python3 "$ACK_REGISTRY_IMAGE" \
+  -B server/admin.py --volume /target/data restore --dir /backup --dest /target/data --sha256 "$SHA"
+~~~
 
 ## 两个时期的回退
 
 - **开放写入前**：可整体切回旧静态站（旧 Nginx 根保留期间）。
-- **开放写入后**：旧静态根可能重新暴露已删除包、遗漏新版本，不再是合法回退；镜像回退使用当前数据卷并需 verify-export 级校验，格式不兼容则停服走恢复流程。MVP 不提供任意历史代次回滚命令。
+- **开放写入后**：旧静态根可能重新暴露已删除包、遗漏新版本，不再是合法回退；仅可使用兼容当前卷格式及权限的镜像，回退前执行 verify-export 级校验，格式不兼容则停服走恢复流程。MVP 不提供任意历史代次回滚命令。
+
+## 卷格式与站点身份
+
+旧卷升级前停服并停用旧 CLI，导出可信备份，按独立摘要验证后在空目录恢复。inspect 只读。新版打开格式 1 时在写锁内先持久化格式 2 和 siteId，再迁移数据库、恢复待完成操作并为已有快照生成带身份的新代次。中断后用同版重开，沿用已分配的 ID。旧镜像和旧 CLI 会拒绝格式 2。不要改回格式标记。升级期间保持停写。首次分配站点 ID 时，代次和 historySha256 会随新快照变化。核对原有包摘要、权限摘要、撤销记录和新站点 ID 后再按授权切流。
+
+普通恢复沿用已有 siteId 和账号权限。若要从备份另建独立站点，须确认所有内容可在新站点公开，并在私有终端执行以下命令。指定已启用的管理员账号，使用独立渠道核验的备份清单摘要。
+
+~~~sh
+python3 -B server/admin.py --volume "$TARGET" restore --dir "$BACKUP" --dest "$TARGET" --sha256 "$SHA" --fork-site --admin-id "$ADMIN"
+~~~
+
+独立恢复生成新 ID，撤销复制来的全部令牌，给指定管理员签发一次性新令牌。保留项目归属、账号授权和历史，目标保持停写。核对新站点身份、账号及权限后再授权解锁。源卷和备份保持原样。
 
 ## 数据库升级
+
+数据库版本 4 增加项目账号授权关系。建表和迁移版本登记在同一事务完成，失败后可重试。原有账号、令牌范围和公开署名保留。旧版协作者仅在拥有者确认转换后改用账号权限。格式 2 隔离旧版运行时。
 
 数据库版本 3 为命名空间增加公开维护者名单。服务打开旧卷时自动升级，默认名单为空。通过元数据接口修改名单时，名单与其他展示信息一起随快照提交和恢复。
 
@@ -142,6 +198,8 @@ python3 -B server/admin.py --volume <卷路径> <命令>
 | 命令 | 说明 |
 | --- | --- |
 | `init [--label N] [--admin-id ID]` | 初始化卷，创建首个管理员；ADMIN_TOKEN 仅打印一次 |
+| `inspect [--owners PATH] [--zip PATH]` | 只读预检和迁移摘要 |
+| `pause-writes --token T` / `resume-writes --token T` | 管理员持久停写或恢复 |
 | `status` | 当前代次、核心/配置版本、pending 数、公开包数 |
 | `recover` | 手动执行启动恢复（正常开卷已自动执行） |
 | `invite --token T --label N [--account-id ID] [--admin]` | 创建账号，TOKEN 仅打印一次 |
@@ -156,6 +214,47 @@ python3 -B server/admin.py --volume <卷路径> <命令>
 | `export --dest DIR [--manifest PATH]` | 导出备份（要求无 pending） |
 | `verify-export --dir DIR` | 校验备份镜像 |
 | `restore --dir DIR --dest NEWVOL` | 恢复到新空目录 |
+
+## 管理员角色变更
+
+先由另一位有效管理员确认目标账号、当前角色和项目归属。在本机私有终端按下列示例使用远程管理入口。ADMIN_SITE 是当前管理员配置的站点别名。目标账号使用自己的私有终端。提升或降级均须确认目标，不能变更自己或取消最后一位有效管理员。无可用管理员时先保留卷并按恢复流程处理。
+
+~~~sh
+python3 -B server/admin.py --site "$ADMIN_SITE" role --account "$ACCOUNT" --role admin --confirm "$ACCOUNT"
+~~~
+
+提权和轮换账号级令牌同事务完成，旧账号令牌立即失效。丢失签发结果时，原管理员按操作标识查询，撤销未交付令牌再重签。新管理员用作者工具 configure-site --replace 写回同一账号的本机凭据，并核对 me、本人项目权限和管理查询。复核通过后才停用旧管理员。历史账号、署名和审计保留。
+
+升级前先停写，备份并核对独立摘要，在新卷演练恢复。对照权限摘要、角色、旧令牌、撤销记录和历史包。若已发生业务或权限写入，禁止直接回切旧卷，恢复时使用识别新版授权的镜像。
+
+## 本机远程管理
+
+管理接口默认关闭。按[部署说明](../delivery/deployment.md)启用管理路径和 Registry 的 --admin-api。以受信 HTTPS 清单地址设置 REGISTRY，在维护者本机仓库根运行。管理 API 只代理专用路径，禁止明文 HTTP 和重定向。旧命令用私有终端输入令牌。新版可用 --site "$SITE" 替代 --registry "$REGISTRY" 并省略 --token - 或 --admin-token -，读取[本机凭据](../../skills/api-contract-kit/references/author.md#本机凭据)。签发、邀请和角色变更仅在私有交互终端执行。远程 --registry 和 --site 均只在终端标准错误流显示新令牌，标准输出的 JSON 只含非秘密结果。禁止将明文写入参数、日志或对话。每次写入前记录 CLI 输出的操作标识。仅用虚构材料在隔离环境验证。
+
+~~~sh
+python3 -B server/admin.py --registry "$REGISTRY" accounts --token -
+python3 -B server/admin.py --registry "$REGISTRY" tokens --token - --account "$ACCOUNT"
+python3 -B server/admin.py --registry "$REGISTRY" invite --token - --label '示例作者' --account-id "$ACCOUNT"
+python3 -B server/admin.py --registry "$REGISTRY" request-status --token - --request-id "$REQUEST_ID"
+~~~
+
+响应丢失后先查询 REQUEST_ID。确认签发已成功但明文丢失时，撤销返回的 TOKEN_ID，再用新标识签发。操作重试使用原 --request-id，不能改变请求内容。最后一个有效管理员令牌不能撤销。冻结会撤销全部令牌，解冻后由管理员重新签发。
+
+~~~sh
+python3 -B server/admin.py --registry "$REGISTRY" revoke --admin-token - --token-id "$TOKEN_ID"
+python3 -B server/admin.py --registry "$REGISTRY" issue --admin-token - --account "$ACCOUNT"
+python3 -B server/admin.py --registry "$REGISTRY" freeze --token - --account "$ACCOUNT"
+python3 -B server/admin.py --registry "$REGISTRY" freeze --token - --account "$ACCOUNT" --unfreeze
+python3 -B server/admin.py --registry "$REGISTRY" core-upgrade --token - --zip "$CORE_ZIP"
+python3 -B server/admin.py --registry "$REGISTRY" takedown --token - --profile "$ID"
+~~~
+
+永久操作仅在核对目标并单独授权后执行。撤回指定版本和永久下架均不可恢复。
+
+~~~sh
+python3 -B server/admin.py --registry "$REGISTRY" withdraw-version --token - --profile "$ID" --version "$VERSION" --confirm "$ID@$VERSION"
+python3 -B server/admin.py --registry "$REGISTRY" takedown --token - --profile "$ID" --hard --confirm "$ID"
+~~~
 
 ## 测试与验证
 

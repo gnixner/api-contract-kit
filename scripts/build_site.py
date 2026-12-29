@@ -89,7 +89,7 @@ def deploy_zip(site, output):
     values, sums = verify(site)
     need((site / "SHA256SUMS").read_bytes() == sums, "Snapshot checksum mismatch")
     reg = decode((site / "registry.json").read_bytes())
-    contract.check_metadata(reg, "registry")
+    contract.check_registry_metadata(reg)
     for group in (*reg["profiles"].values(), *reg.get("archivedProfiles", {}).values()):
         for entry in group["versions"].values():
             content = contract.unpack((site / entry["url"]).read_bytes())

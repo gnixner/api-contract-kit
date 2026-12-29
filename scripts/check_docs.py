@@ -94,7 +94,7 @@ def check_layout(items):
     from export_public import AGENT_ENTRIES
     fixed = {"AGENTS.md", "README.md", "SECURITY.md", "CONTRIBUTING.md", "SKILL.md", "PROFILE.md", "CHANGELOG.md", "VERSION"}
     for name in items:
-        if name in ("LICENSE", ".github/workflows/acceptance.yml") or name in AGENT_ENTRIES:
+        if name in ("LICENSE", ".github/workflows/acceptance.yml", "deploy/compose.yaml") or name in AGENT_ENTRIES:
             continue
         parts = name.split("/")
         for folder in parts[:-1]:
@@ -133,7 +133,7 @@ def source(sync=False):
     sync_contract()
     root = pkg.root
     paths = [*root.glob("*.md"), root / "LICENSE"]
-    for name in ("packages", "profiles", "skills", "docs", "scripts", "tests", "config", "releases", "server", "site"):
+    for name in ("packages", "profiles", "skills", "docs", "scripts", "tests", "config", "releases", "server", "site", "deploy"):
         if name == "site" and (root / name).exists():
             paths.extend(path for path in (root / name).iterdir() if path.is_file())
             for folder in ("src", "tests"):

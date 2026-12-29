@@ -22,20 +22,22 @@ FILES = (
     "docs/maintenance/repository-conventions.md", "docs/maintenance/documentation.md",
     "docs/site/acceptance.md", "docs/delivery/deployment.md", "docs/delivery/release-lifecycle.md",
     "docs/server/api.md", "docs/server/acceptance.md", "docs/server/operations.md",
-    "packages/contract/ack_contract.py", "server/admin.py", "server/README.md",
+    "packages/contract/ack_contract.py", "packages/contract/ack_credentials.py", "server/admin.py", "server/README.md",
     "server/CHANGELOG.md", "server/Dockerfile", "server/Dockerfile.dockerignore",
     "site/README.md", "site/CHANGELOG.md", "site/Dockerfile", "site/Dockerfile.dockerignore",
     "site/index.html", "site/tsconfig.json", "site/package.json", "site/pnpm-lock.yaml",
-    "site/renderer.py", "site/serve.py", "site/tests/acceptance.mjs",
+    "site/renderer.py", "site/serve.py", "site/tests/acceptance.mjs", "site/build-icons.mjs",
     "scripts/acceptance.py", "scripts/build_site.py", "scripts/check_docs.py", "scripts/export_public.py",
     "scripts/package_skill.py", "scripts/release_tool.py", "scripts/serve.py", "scripts/sync_contract.py",
-    "tests/fixtures.py", "tests/test_distribution.py", "tests/test_docs.py",
+    "deploy/compose.yaml", "scripts/render_proxy.py", "scripts/verify_origin.py",
+    "tests/test_credentials.py", "tests/fixtures.py", "tests/test_distribution.py", "tests/test_docs.py",
     "tests/test_package_skill.py", "tests/test_release_tool.py",
-    "server/registryd/__init__.py", "server/registryd/ack_contract.py", "server/registryd/backup.py",
+    "server/registryd/__init__.py", "server/registryd/ack_contract.py", "server/registryd/ack_credentials.py",
+    "server/registryd/backup.py",
     "server/registryd/catalog.py", "server/registryd/db.py", "server/registryd/engine.py",
-    "server/registryd/errors.py", "server/registryd/http.py", "server/registryd/migration.py",
+    "server/registryd/remote.py", "server/registryd/inspection.py", "server/registryd/errors.py", "server/registryd/http.py", "server/registryd/migration.py",
     "server/registryd/statecheck.py", "server/registryd/util.py", "server/registryd/volume.py",
-    "server/tests/helpers.py", "server/tests/test_author_guide.py", "server/tests/test_cli.py",
+    "server/tests/test_deployment.py", "server/tests/helpers.py", "server/tests/test_author_guide.py", "server/tests/test_cli.py",
     "server/tests/test_disclosure.py", "server/tests/test_engine.py", "server/tests/test_http.py",
     "site/tests/test_site.py", "site/src/app.ts", "site/src/highlight.ts", "site/src/icons.ts",
     "site/src/markdown.ts", "site/src/style.css", "site/src/version-picker.ts",
@@ -45,7 +47,7 @@ RESTRICTED_DOCS = {
     "docs/server/implementation-prompt.md", "docs/archive/README.md", "docs/archive/profile-composition-plan.md",
 }
 PATTERNS = ("scripts/*.py", "tests/*.py", "server/registryd/*.py", "server/tests/*.py",
-            "site/tests/*.py", "site/src/*.ts", "site/src/*.css")
+            "site/tests/*.py", "site/src/*.ts", "site/src/*.css", "site/*.mjs")
 SECRET = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----|ack_[a-zA-Z0-9_-]{64}"
                     r"|(?:ghp_|github_pat_|sk-)[a-zA-Z0-9_-]{24,}|https?://[^/\s]+@")
 

@@ -3,7 +3,7 @@ WORKDIR /build
 RUN npm install --global pnpm@8.7.0
 COPY package.json pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile --ignore-scripts
-COPY index.html tsconfig.json ./
+COPY index.html tsconfig.json build-icons.mjs ./
 COPY src/ src/
 RUN pnpm build
 

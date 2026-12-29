@@ -1,23 +1,13 @@
 import {
-    ArrowDown, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Check, ChevronRight,
+    ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Check, ChevronRight,
     CodeXml, Copy, createElement, Download, Eye, File, FileBraces, FileCode,
-    FileText, Folder, FolderOpen, ListTree, Plus, SlidersHorizontal, type IconNode
+    FileText, Folder, FolderOpen, ListTree, type IconNode
 } from "lucide";
 
 export function icon(node: IconNode, name = "") {
     return createElement(node, {
         "aria-hidden": "true", class: "icon " + name, "stroke-width": "1.8"
     });
-}
-
-export function decorateControls() {
-    const arrows = {down: ArrowDown, right: ArrowRight, download: Download};
-    for (const link of document.querySelectorAll<HTMLElement>("[data-icon]")) {
-        const node = arrows[link.dataset.icon as keyof typeof arrows];
-        if (node) link.append(icon(node));
-    }
-    document.getElementById("profiles-link")!.prepend(icon(Plus));
-    for (const button of document.querySelectorAll(".copy")) button.prepend(icon(Copy));
 }
 
 export function decorateFolder(summary: HTMLElement) {
@@ -31,4 +21,4 @@ export function decorateFile(link: HTMLElement, name: string) {
 }
 
 export {ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Check, ChevronRight, CodeXml, Copy, Download, Eye,
-    ListTree, SlidersHorizontal};
+    ListTree};

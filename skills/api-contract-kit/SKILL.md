@@ -2,7 +2,7 @@
 name: api-contract-kit
 description: "接口契约工具箱。前端提取接口需求、审查消费代码、规划接入，服务端生成和更新中文接口文档，核对覆盖、分析变更、创建、发布和维护项目 Profile。API requirements, documentation, consumer/provider reviews, integration plans and profile publishing and maintenance."
 metadata:
-  version: "1.8.1"
+  version: "1.11.1"
 ---
 
 # 接口契约文档
@@ -13,7 +13,7 @@ metadata:
 
 先识别交付物，再确定参与项目和调用关系。调用者是消费方，响应者是提供方。一个服务可在不同调用中承担两种角色。若仅问管理或创建配置，直接进入相应指南。混合任务分段报告，避免把需求写成事实。
 
-- 首次发布、更新线上版本、维护署名与协作者、停更、恢复或删除请读[发布与维护 Profile](references/author.md)。先核对目标与授权，按需运行 author.py，禁止将令牌放入对话或文件。
+- 首次发布、更新线上版本、维护署名与账号授权、停更、恢复或删除请读[发布与维护 Profile](references/author.md)。先核对目标与授权，按需运行 author.py，令牌仅限私有终端、宿主注入或用户明确选择的本机凭据。禁止输出明文或写入项目文件。
 - 创建、审查、更新、验证、打包项目配置请读 [Profile Builder](references/builder.md)。创建先盘点，等负责人确认后才写文件，禁止自动激活或发布。
 - 需求提取、消费审查、接入计划和变更影响请读 [消费方与协作流程](references/consumer.md) 及 [输出模板](assets/consumer.md)。允许只有消费方材料。按角色选择证据，缺少服务端材料不阻断需求提取。
 - 服务端生成、更新和两种审查见下表。跨项目任务按调用逐项核查，最后按用户动作汇总共享事实、差异与缺口。

@@ -74,8 +74,11 @@ def fetch(url):
         return data
 
 
-def registry(url):
-    doc = decode(fetch(url))
+def registry(url, expected_sha256=None):
+    raw = fetch(url)
+    if expected_sha256 is not None:
+        need(digest(raw) == expected_sha256.lower(), "注册表与独立可信摘要不符")
+    doc = decode(raw)
     need(doc["schemaVersion"] == 1 and doc["name"] == NAME, "Registry 版本或名称不匹配")
     need(isinstance(doc["profiles"], dict), "无效配置清单")
     for name, group in [("core", doc["core"]), *doc["profiles"].items()]:
@@ -311,6 +314,42 @@ def verify_source(group, source):
          "同一 ID 的来源不同，请使用独立安装目录")
 
 
+def migrate_source(args, data, cfg, core):
+    """Verify every affected version before atomically switching installation state."""
+    old = registry_url(args.source, insecure=True)
+    new = registry_url(args.registry, insecure=args.allow_http)
+    need(old != new and cfg.get("registry") == old, "当前注册表与原来源不符")
+    need(re.fullmatch(r"[a-fA-F0-9]{64}", args.registry_sha256), "需要独立可信的清单摘要")
+    verify_installed(data, core)
+    remote = registry(new, args.registry_sha256)
+    affected = []
+    for name, group in data["profiles"].items():
+        records = group["versions"]
+        if all(record["source"] == "local" for record in records.values()):
+            continue
+        verify_source(group, old)
+        versions = remote["profiles"].get(name, {}).get("versions", {})
+        for v, record in records.items():
+            need(v in versions, f"{name}@{v} 不在新清单，停止迁移")
+            entry = versions[v]
+            blob = fetch(new.rsplit("/", 1)[0] + "/" + entry["url"])
+            need(digest(blob) == entry["sha256"], "下载摘要不匹配")
+            files = unpack(blob)
+            meta = validate_profile(files, name, v, core)
+            need(meta["compatibleCore"] == entry["compatibleCore"] and tree_hash(files) == record["hash"],
+                 f"{name}@{v} 内容与本地安装不符")
+            affected.append(f"{name}@{v}")
+    if args.apply:
+        for group in data["profiles"].values():
+            for record in group["versions"].values():
+                if record["source"] == old:
+                    record["source"] = new
+        # Save the effective config and version records in one atomic state switch.
+        data["config"] = {"registry": new, "allowHttp": new.startswith("http:"), "autoCheck": False}
+        save(DATA / "state.json", data)
+    return {"source": old, "registry": new, "versions": sorted(affected), "applied": args.apply}
+
+
 def install(data, core, files, name, v, source, active):
     validate_profile(files, name, v, core)
     existing = data["profiles"].get(name)
@@ -425,8 +464,8 @@ def run(args):
     if args.command == "resolve-set":
         return resolve_set(args, core)
     defaults = local(ROOT / "defaults.json", {})
-    cfg = local(DATA / "config.json", defaults.copy())
     data = state()
+    cfg = data["config"] if "config" in data else local(DATA / "config.json", defaults.copy())
     groups = data["profiles"]
     cmd = args.command
     if cmd == "resolve":
@@ -448,6 +487,8 @@ def run(args):
     if cmd == "doctor":
         verify_installed(data, core)
         return {"integrity": "ok", "core": core, "profiles": sorted(groups)}
+    if cmd == "migrate-source":
+        return migrate_source(args, data, cfg, core)
     if cmd == "configure":
         verify_core()
         need(not (args.auto and args.offline), "离线模式不可启用联网检查")
@@ -458,7 +499,11 @@ def run(args):
             need(url, "通用版需显式提供 --registry")
             cfg = {"registry": registry_url(url, args.http or args.allow_http),
                    "allowHttp": url.startswith("http:"), "autoCheck": args.auto}
-        save(DATA / "config.json", cfg)
+        if "config" in data:
+            data["config"] = cfg
+            save(DATA / "state.json", data)
+        else:
+            save(DATA / "config.json", cfg)
         return cfg
     if cmd == "list":
         verify_core()
@@ -553,6 +598,12 @@ def main():
     mode.add_argument("--offline", action="store_true")
     p.add_argument("--allow-http", action="store_true")
     p.add_argument("--auto", action="store_true")
+    p = commands.add_parser("migrate-source")
+    p.add_argument("--source", required=True, help="当前完整清单地址")
+    p.add_argument("--registry", required=True, help="新清单地址")
+    p.add_argument("--registry-sha256", required=True, help="独立渠道核验的清单摘要")
+    p.add_argument("--allow-http", action="store_true")
+    p.add_argument("--apply", action="store_true", help="明确授权后才写入安装记录")
     p = commands.add_parser("import")
     p.add_argument("path", type=Path)
     p.add_argument("--sha256", required=True)
@@ -573,7 +624,9 @@ def main():
         auto = args.command == "check" and args.auto
         require_installation()
         writes = args.command in ("install", "import", "configure", "rollback", "update", "use")
-        if auto and (os.environ.get("CI") or not local(DATA / "config.json", {}).get("autoCheck")):
+        if args.command == "migrate-source" and args.apply:
+            writes = True
+        if auto and (os.environ.get("CI") or not state().get("config", local(DATA / "config.json", {})).get("autoCheck")):
             print('{"skipped":"disabled/offline/CI"}')
             return
         if writes or auto:

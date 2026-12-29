@@ -1,6 +1,6 @@
 {
   "name": "api-contract-kit-site",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@8.7.0",
@@ -9,8 +9,8 @@
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "build": "pnpm run check && vite build --base ./ && cp node_modules/@fontsource-variable/geist/LICENSE dist/geist-license.txt && cat node_modules/markdown-it/LICENSE node_modules/lucide/LICENSE node_modules/highlight.js/LICENSE > dist/third-party-licenses.txt",
-    "watch": "vite build --base ./ --watch"
+    "build": "pnpm run check && vite build --config build-icons.mjs --base ./ && cp node_modules/@fontsource-variable/geist/LICENSE dist/geist-license.txt && cat node_modules/markdown-it/LICENSE node_modules/lucide/LICENSE node_modules/highlight.js/LICENSE > dist/third-party-licenses.txt",
+    "watch": "vite build --config build-icons.mjs --base ./ --watch"
   },
   "dependencies": {
     "@fontsource-variable/geist": "6.0.1",

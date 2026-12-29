@@ -31,10 +31,10 @@ python3 -B scripts/package_skill.py --candidate
 | 提取需求、编写契约、审查或分析变更 | [使用指南](skills/api-contract-kit/docs/usage.md) · [任务提示词](skills/api-contract-kit/docs/prompts.md) |
 | 管理版本和项目配置 | [安装、选择与回滚](skills/api-contract-kit/references/management.md) |
 | 创建、发布和维护 Profile | [制作指南](skills/api-contract-kit/references/builder.md) · [作者指南](skills/api-contract-kit/references/author.md) |
-| 运行注册表与站点 | [Server](server/README.md) · [Site](site/README.md) |
+| 运行注册表与站点 | [Server](server/README.md) · [Site](site/README.md) · [部署、换机与源站核验](docs/delivery/deployment.md) |
 | 维护仓库、测试和交付 | [文档导航](docs/README.md) · [全仓验收](docs/maintenance/acceptance.md) |
 
-项目方独立维护 Profile，部署站管理发行。公开源码仅收通用工具与文档。内部共享使用独立受限部署。参阅[贡献说明](CONTRIBUTING.md)和[安全说明](SECURITY.md)。
+项目方独立维护 Profile，部署站管理发行。同一注册表的多个域名和 IP 共享站点身份，作者按[本机凭据](skills/api-contract-kit/references/author.md#本机凭据)绑定一个账号。公开源码仅收通用工具与文档。内部共享使用独立受限部署。参阅[贡献说明](CONTRIBUTING.md)和[安全说明](SECURITY.md)。
 
 ## 许可
 

@@ -2,7 +2,7 @@
 
 维护前先看[维护规则](../../AGENTS.md)和[文档规范](documentation.md)。
 
-源码按[目录规则](repository-conventions.md)维护。修改契约时只编辑 packages/contract/ack_contract.py，再执行 python3 -B scripts/sync_contract.py。Skill 与 Server 各自携带同一份字节，运行时无需共享路径。修改核心同步 VERSION、SKILL.md 和 CHANGELOG.md，新增文件同步打包白名单。Server 和 Site 分别维护版本与变更记录。
+源码按[目录规则](repository-conventions.md)维护。修改契约或凭据模块时只编辑 packages/contract/ 下的对应文件，再执行 python3 -B scripts/sync_contract.py。Skill 与 Server 各自携带同一份字节，运行时无需共享路径。修改核心同步 VERSION、SKILL.md 和 CHANGELOG.md，新增文件同步打包白名单。Server 和 Site 分别维护版本与变更记录。
 
 项目方在独立目录维护 Profile。项目 Agent 根据目标仓库规范规划 supplement 路径及名称，经授权后再修改绑定。参阅[协作指南](../skill/profile-composition.md)和[交付规则](../profile/contribution.md)。
 
@@ -32,6 +32,7 @@
 
 | 目的 | 命令 | 范围 |
 | --- | --- | --- |
+| 核对服务入口 | `python3 -B scripts/verify_origin.py --help` | 见[部署与源站核验](../delivery/deployment.md)。显式指定入口与独立可信材料，仅发送读取请求。 |
 | 核对契约副本 | `python3 -B scripts/sync_contract.py --check` | 比对两份副本与唯一源码，发现差异时退出。 |
 | 核对文档 | `python3 -B scripts/check_docs.py` | 检查目录、索引、相对链接、章节锚点、版本和现有发行记录。 |
 | 核对公开候选内容 | `python3 -B scripts/export_public.py --check` | 在受限维护库检查允许导出的文件和内容。 |
