@@ -210,12 +210,13 @@ try {
     await inspectFirstPaint();
     await resize(1280);
     await visit("", "#release:not([hidden])");
+    await ready('document.getElementById("registry-link").textContent === new URL("registry.json", document.baseURI).href');
     const prompt = await evaluate('document.querySelector("#first-prompt").textContent');
     assert(prompt.includes(base + "registry.json"));
     assert.match(prompt, /允许联网.*获准后读取清单.*确认下载和安装后再下载.*独立可信渠道.*验证通过后再安装/s);
     await evaluate('document.querySelector(".hero .copy").click()');
     await ready('document.querySelector(".hero .copy").hasAttribute("data-copied") || window.getSelection().toString().includes("registry.json")');
-    await visit("profiles/", "#results .card-heading");
+    await visit("profiles/", "#results .meta");
     assert(await evaluate('document.querySelector("#results .meta").textContent.includes("预约作者")'));
     assert(await evaluate('!document.querySelector("#directory a[href=\'authors/\']")'));
     await visit("core/?doc=references/builder.md", '.markdown a[href*="author.md"]');
